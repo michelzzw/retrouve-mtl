@@ -89,7 +89,13 @@ input[type=search], .select-icon select { padding-inline-start: 2.45rem; }
 .select-icon select { appearance: none; padding-inline-end: 2.15rem; }
 .select-icon.plain select { padding-inline-start: .86rem; }
 .select-icon .chev { width: 17px; left: auto; right: .75rem; }
-.board-controls { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-top: 1.1rem; }
+.board-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .6rem 1rem; margin-top: 1.1rem; }
+.board-control-actions, .nearby-controls, .post-location-controls { display: flex; align-items: center; flex-wrap: wrap; gap: .45rem; }
+.board-control-actions { margin-inline-start: auto; }
+.nearby-controls .button, .nearby-radius select { min-height: 43px; }
+.nearby-radius select { width: auto; padding-block: .5rem; }
+.nearby-help, .geo-feedback { margin-top: .5rem; color: var(--muted); font-size: .875rem; }
+.geo-feedback-error { color: #832d2d; }
 .segments { display: flex; flex-wrap: wrap; gap: .42rem; }
 .segment { display: inline-flex; align-items: center; justify-content: center; gap: .45rem; min-height: 40px; padding: .45rem .92rem; border-radius: 8px; background: white; border: 1px solid var(--line); color: #405449; font-size: .93rem; font-weight: 700; }
 .segment:hover { border-color: #91aa95; }
@@ -115,6 +121,7 @@ input[type=search], .select-icon select { padding-inline-start: 2.45rem; }
 .card-body h3 { color: var(--ink); font-size: 1.13rem; line-height: 1.25; margin: .29rem 0 .51rem; overflow-wrap: anywhere; }
 .meta { display: flex; align-items: center; gap: .4rem; color: var(--muted); font-size: .895rem; min-width: 0; overflow-wrap: anywhere; margin-top: .27rem; }
 .meta svg { width: 16px; height: 16px; }
+.listing-distance { color: var(--green); font-weight: 650; }
 .picture-empty { width: 100%; height: 100%; display: grid; place-items: center; color: #52745e; background: #e1eae0; }
 .picture-empty.wallet, .picture-empty.bags { background: #eee4d4; color: #8c6447; }
 .picture-empty.electronics, .picture-empty.documents { background: #e1e9eb; color: #4d6871; }
@@ -139,6 +146,11 @@ fieldset { padding: 0; border: 0; margin: 0; min-width: 0; }
 .field { display: grid; align-content: start; gap: .36rem; min-width: 0; }
 .field label, fieldset legend { font-weight: 720; }
 fieldset legend { margin-bottom: .52rem; }
+.post-location { border: 1px solid var(--line); border-radius: 9px; padding: .6rem .9rem .9rem; }
+.post-location legend { margin-bottom: 0; padding-inline: .25rem; }
+.post-location > p:first-of-type { margin-block-end: .6rem; color: var(--muted); font-size: .875rem; }
+.geo-tagged { display: inline-flex; align-items: center; gap: .36rem; color: var(--green); font-size: .91rem; font-weight: 650; }
+.post-location .field-error { display: block; margin-top: .5rem; color: #812d2e; }
 .field small { color: var(--muted); font-size: .875rem; }
 .field .field-error { color: #812d2e; }
 [aria-invalid=true] { border-color: #a83a3a !important; }

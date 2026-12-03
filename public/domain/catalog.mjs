@@ -41,6 +41,16 @@ function daysAgo(date, days) {
   return new Date(Date.parse(`${date}T00:00:00.000Z`) - days * DAY_MS).toISOString().slice(0, 10);
 }
 
+// Fictional geotags centered on public areas, stored at the published grid precision.
+export const DEMO_LOCATIONS = Object.freeze({
+  'example-keys': Object.freeze({ lat: 45.53, lng: -73.57, accuracyMeters: 1_000 }),
+  'example-wallet': Object.freeze({ lat: 45.49, lng: -73.59, accuracyMeters: 1_000 }),
+  'example-backpack': Object.freeze({ lat: 46.82, lng: -71.23, accuracyMeters: 1_000 }),
+  'example-transit-card': Object.freeze({ lat: 45.56, lng: -73.72, accuracyMeters: 1_000 }),
+  'example-keys-lost': Object.freeze({ lat: 45.53, lng: -73.57, accuracyMeters: 1_000 }),
+  'example-gloves': Object.freeze({ lat: 45.55, lng: -73.48, accuracyMeters: 1_000 }),
+});
+
 const DEMO = [
   {
     id: 'example-keys', type: 'found', category: 'keys', city: 'montreal', area: 'Parc La Fontaine',
@@ -98,6 +108,7 @@ export function seedListings(now = new Date()) {
   const today = serviceDate(now);
   return DEMO.map(({ age, ...listing }, index) => ({
     ...listing,
+    ...(Object.hasOwn(DEMO_LOCATIONS, listing.id) ? { location: DEMO_LOCATIONS[listing.id] } : {}),
     eventDate: daysAgo(today, age),
     createdAt: new Date(now.getTime() - (index + 1) * 60 * 60 * 1000).toISOString(),
     status: 'open',

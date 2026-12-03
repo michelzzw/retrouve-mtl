@@ -23,6 +23,12 @@ Default sample listings are fictional. Images in those listings were generated f
 
 The browsing and claim flow draws on familiar patterns documented by [iLost](https://support.ilost.co/en/articles/341042-i-have-lost-something-what-can-i-do) and [Lost Items Community](https://lostitemscommunity.com/). Retrouve has its own visual design.
 
+## Localisation / Location
+
+- **Près de moi / Near me** asks for your browser’s location and sorts listings with an attached location within a 2–50 km radius. Distances are approximate straight-line estimates. Your search location stays in memory in the current tab. Turning off the filter or reloading clears it.
+- The posting form can attach a location when you are at the spot where the item was lost or found. The browser and server both snap it to a grid of about one kilometre. The listing includes that grid point and a coarse accuracy band. The post owner can remove it later from the listing.
+- Location is optional. City and neighbourhood work independently when permission is denied, accuracy is poor, or the browser cannot provide a fix. Use HTTPS or localhost. No map provider or location API key is needed. The browser’s permission and secure-context requirements are defined in the [W3C Geolocation specification](https://www.w3.org/TR/geolocation/).
+
 ## Architecture
 
 - **public/** contains the browser application, HTML, responsive styles, copy dictionaries and demo assets. Author text is escaped before rendering and never sent to a translation service.
@@ -31,7 +37,7 @@ The browsing and claim flow draws on familiar patterns documented by [iLost](htt
 - **worker/**, **drizzle/** and **scripts/build-hosted.mjs** adapt the same API to a Cloudflare Worker with D1. Run **node scripts/build-hosted.mjs** to build the Sites deployment artifact. The migration is applied before the Worker is published.
 - **test/** covers bilingual matching, false matches, localized text, filters, invalid requests, separate-session messaging and return, durable or concurrent writes, and Worker integration. GitHub Actions runs the suite on Windows and Linux.
 
-The ranker compares an open lost post to open found posts using category, approximate Québec locality, event date, and shared terms. It normalizes accents and a small French–English vocabulary. Content in other languages can match on structured fields and shared terms. Suggested matches require human verification.
+The ranker compares an open lost post to open found posts using category, approximate Québec locality or attached locations, event date, and shared terms. It normalizes accents and a small French–English vocabulary. Content in other languages can match on structured fields and shared terms. Suggested matches require human verification.
 
 ## Configuration
 

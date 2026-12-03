@@ -52,6 +52,7 @@ function browser(worker, env) {
 test('worker serves embedded assets and initializes its D1 board', async context => {
   const worker = createWorker({ '/index.html': Buffer.from('<title>Retrouve</title>').toString('base64') });
   const html = await worker.fetch(new Request(origin));
+  assert.equal(html.headers.get('permissions-policy'), 'geolocation=(self)');
   assert.equal(await html.text(), '<title>Retrouve</title>');
   const request = browser(worker, { DB: d1Database(context) });
   const board = await request('/api/board');
@@ -70,6 +71,7 @@ test('D1 retains concurrent publishes and mediates private messages across worke
   const listing = {
     type: 'found', title: 'Clés avec ruban rouge', category: 'keys', city: 'montreal', area: 'Parc La Fontaine',
     eventDate: '2026-02-17', language: 'fr-CA', description: 'J’ai trouvé ces clés près de la patinoire.',
+    location: { lat: 45.52536, lng: -73.56984, accuracyMeters: 38.9 },
   };
   const posts = await Promise.all(Array.from({ length: 5 }, (_, index) => finder('/api/listings', 'POST', {
     ...listing, title: `${listing.title} ${index + 1}`,
@@ -79,6 +81,7 @@ test('D1 retains concurrent publishes and mediates private messages across worke
   assert.equal(board.data.listings.length, 5);
 
   const id = posts[0].data.listing.id;
+  assert.deepEqual(board.data.listings.find(item => item.id === id).location, { lat: 45.53, lng: -73.57, accuracyMeters: 1000 });
   const claim = await sender(`/api/listings/${id}/threads`, 'POST', { text: 'Il y a trois clés.' });
   assert.equal(claim.response.status, 201);
   const replyPath = `/api/threads/${claim.data.thread.id}/messages`;
@@ -89,4 +92,8 @@ test('D1 retains concurrent publishes and mediates private messages across worke
   assert.deepEqual((await spectator('/api/threads')).data.threads, []);
   const closure = await finder(`/api/listings/${id}`, 'PATCH', { status: 'resolved' });
   assert.equal(closure.data.listing.status, 'resolved');
+  const removal = await finder(`/api/listings/${id}`, 'PATCH', { location: null });
+  assert.equal(removal.response.status, 200);
+  const updated = await spectator('/api/board');
+  assert.ok(!Object.hasOwn(updated.data.listings.find(item => item.id === id), 'location'));
 });

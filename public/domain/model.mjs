@@ -1,4 +1,5 @@
 import { CATEGORIES, CITIES, DAY_MS, serviceDate } from './catalog.mjs';
+import { coarsenLocation, distanceKm, locationSeparation } from './geo.mjs';
 
 const CATEGORY_IDS = new Set(CATEGORIES.map(({ id }) => id));
 const CITY_BY_ID = new Map(CITIES.map((city) => [city.id, city]));
@@ -23,7 +24,7 @@ function epochDay(date) {
 
 export function validateListing(input, { now = new Date() } = {}) {
   const errors = {};
-  const { type, category, city, eventDate } = input ?? {};
+  const { type, category, city, eventDate, location } = input ?? {};
   const title = textField(input, 'title', errors, true);
   const description = textField(input, 'description', errors, true);
   const area = textField(input, 'area', errors, true);
@@ -46,7 +47,14 @@ export function validateListing(input, { now = new Date() } = {}) {
     }
   }
 
-  return { value: { type, category, city, eventDate, title, description, area, language }, errors };
+  const value = { type, category, city, eventDate, title, description, area, language };
+  if (location != null) {
+    const approximateLocation = coarsenLocation(location);
+    if (approximateLocation) value.location = approximateLocation;
+    else errors.location = 'invalid';
+  }
+
+  return { value, errors };
 }
 
 // Fold accents on Latin letters for French and English while preserving other writing systems.
@@ -171,22 +179,20 @@ function overlap(left, right) {
 }
 
 const METRO_DISTANCE_KM = 22;
-const EARTH_RADIUS_KM = 6371;
-const TO_RADIANS = Math.PI / 180;
+const STRONG_GPS_MATCH_KM = 4.5;
+const NEAR_GPS_MATCH_KM = 10;
 
 function nearbyCities(left, right) {
   const leftCentre = CITY_BY_ID.get(left)?.centre;
   const rightCentre = CITY_BY_ID.get(right)?.centre;
   if (!leftCentre || !rightCentre) return false;
 
-  const [leftLat, leftLng] = leftCentre.map((degree) => degree * TO_RADIANS);
-  const [rightLat, rightLng] = rightCentre.map((degree) => degree * TO_RADIANS);
-  const h = Math.sin((leftLat - rightLat) / 2) ** 2
-    + Math.cos(leftLat) * Math.cos(rightLat) * Math.sin((leftLng - rightLng) / 2) ** 2;
-  return 2 * EARTH_RADIUS_KM * Math.asin(Math.min(1, Math.sqrt(h))) <= METRO_DISTANCE_KM;
+  const [leftLat, leftLng] = leftCentre;
+  const [rightLat, rightLng] = rightCentre;
+  return distanceKm({ lat: leftLat, lng: leftLng }, { lat: rightLat, lng: rightLng }) <= METRO_DISTANCE_KM;
 }
 
-function placeEvidence(subject, candidate) {
+function textPlaceEvidence(subject, candidate) {
   const subjectArea = areaTerms(subject.area);
   const candidateArea = areaTerms(candidate.area);
   const shared = overlap(subjectArea, candidateArea).length;
@@ -196,6 +202,17 @@ function placeEvidence(subject, candidate) {
   if (subject.city === candidate.city && subject.city !== 'other') return { score: 15, reason: 'place' };
   if (nearbyCities(subject.city, candidate.city)) return { score: 7, reason: 'nearby' };
   return null;
+}
+
+function placeEvidence(subject, candidate) {
+  const separation = locationSeparation(subject.location, candidate.location);
+  if (separation?.minimum > METRO_DISTANCE_KM) return null;
+
+  const text = textPlaceEvidence(subject, candidate);
+  if (!separation) return text;
+  if (separation.maximum <= STRONG_GPS_MATCH_KM) return { score: 29, reason: 'gps' };
+  if (separation.maximum <= NEAR_GPS_MATCH_KM && (text?.score ?? 0) < 18) return { score: 18, reason: 'gps' };
+  return text;
 }
 
 const MAX_DAYS_AFTER_LOSS = 45;
