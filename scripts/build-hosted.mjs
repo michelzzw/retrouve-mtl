@@ -1,4 +1,5 @@
-import { copyFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import assert from 'node:assert/strict';
+import { copyFile, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { extname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { assetContentTypes } from '../server/http-headers.mjs';
@@ -16,6 +17,40 @@ const modules = [
   'worker/d1-store.mjs',
   'worker/site.mjs',
 ];
+
+// The hosted Worker has one entry module. Keep ordinary ESM in source and give
+// each module a private scope in the deployment file. This graph uses only
+// named imports and declaration exports. Reject other forms during the build.
+async function embedRuntime() {
+  const bundled = new Map();
+  const output = [];
+  for (const path of modules) {
+    const url = new URL(path, root);
+    const symbol = `workerModule${bundled.size}`;
+    const exported = new Set();
+    const input = (await readFile(url, 'utf8')).replaceAll('\r\n', '\n');
+    const source = input
+      .replace(/^import\s*\{([\w$,\s]+)\}\s*from\s*(['"])([^'"\n]+)\2;[ \t]*$/gm, (_, bindings, _quote, specifier) => {
+        const dependency = bundled.get(new URL(specifier, url).href);
+        const names = bindings.split(',').map(name => name.trim()).filter(Boolean);
+        if (!dependency || names.some(name => !dependency.exported.has(name))) {
+          throw new Error(`Unsupported Worker import in ${path}: ${specifier}`);
+        }
+        return `const { ${names.join(', ')} } = ${dependency.symbol};`;
+      })
+      .replace(/^export ((?:async )?function|const|let|class) ([\w$]+)/gm, (_, declaration, name) => {
+        exported.add(name);
+        return `${declaration} ${name}`;
+      });
+    if (/^[ \t]*(?:import|export)\b/m.test(source) || /\bimport\s*[.(]/.test(source)) {
+      throw new Error(`Unsupported Worker module syntax in ${path}`);
+    }
+    output.push(`// ${path}\nconst ${symbol} = (() => {\n${source}\nreturn { ${[...exported].join(', ')} };\n})();`);
+    bundled.set(url.href, { symbol, exported });
+  }
+  const entry = bundled.get(new URL('worker/site.mjs', root).href);
+  return { runtimeCode: output.join('\n\n'), entry: entry.symbol };
+}
 
 async function copy(sourceFile, destinationFile) {
   await mkdir(new URL('./', destinationFile), { recursive: true });
@@ -42,10 +77,21 @@ const config = JSON.parse(await readFile(manifest, 'utf8'));
 if (!config.project_id || config.static != null || config.d1 !== 'DB') {
   throw new Error('A hosted build requires a Sites project ID and a D1 binding named DB.');
 }
-const assets = await embedAssets();
+const [assets, { runtimeCode, entry }] = await Promise.all([embedAssets(), embedRuntime()]);
+const workerSource = `${runtimeCode}\n\nexport default ${entry}.createWorker(${JSON.stringify(assets)});\n`;
+// Loading through a data URL fails if an external runtime import survives.
+const { default: worker } = await import(`data:text/javascript;base64,${Buffer.from(workerSource).toString('base64')}`);
+const smoke = await worker.fetch(new Request('https://build-check.invalid/'));
+assert.equal(smoke.status, 200);
+assert.match(smoke.headers.get('content-type') ?? '', /^text\/html/);
+
+await mkdir(runtime, { recursive: true });
+const realRuntime = await realpath(runtime);
+assert.equal(realRuntime, join(await realpath(root), 'dist', 'server'), 'The generated Worker directory must stay in the project.');
+await rm(realRuntime, { recursive: true });
+await mkdir(runtime);
 await Promise.all([
   copy(manifest, new URL('.openai/hosting.json', destination)),
-  ...modules.map(path => copy(new URL(path, root), new URL(path, runtime))),
+  writeFile(new URL('index.js', runtime), workerSource),
 ]);
-await writeFile(new URL('index.js', runtime), `import { createWorker } from './worker/site.mjs';\nexport default createWorker(${JSON.stringify(assets)});\n`);
-console.log(`Built ${Object.keys(assets).length} hosted assets and ${modules.length} runtime modules.`);
+console.log(`Built one hosted Worker with ${Object.keys(assets).length} embedded assets.`);

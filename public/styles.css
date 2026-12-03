@@ -57,7 +57,7 @@ h1, h2 { line-height: 1.13; letter-spacing: -.035em; }
 .hero-copy { padding: 2.9rem 1.25rem 3rem clamp(2rem, 5.3vw, 4.55rem); position: relative; z-index: 1; }
 .hero-region { display: flex; align-items: center; gap: .47rem; width: max-content; color: #e1edca; letter-spacing: .115em; font-size: .76rem; font-weight: 750; margin-bottom: 1.15rem; }
 .hero-region svg { width: 17px; height: 17px; }
-.hero h1 { font: normal clamp(2.85rem, 5.85vw, 5.05rem)/.96 var(--serif); letter-spacing: -.071em; margin-bottom: 1.21rem; }
+.hero h1 { font: normal clamp(2.7rem, 5.1vw, 4.5rem)/.96 var(--serif); letter-spacing: -.071em; margin-bottom: 1.21rem; }
 .hero h1 i { color: #d7edb4; font-weight: normal; }
 .hero p { color: #e1ebe0; font-size: 1.06rem; max-width: 28rem; }
 .hero-actions { display: flex; flex-wrap: wrap; gap: .68rem; margin-top: 1.52rem; }
