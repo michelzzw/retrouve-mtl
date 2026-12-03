@@ -1,5 +1,7 @@
 import { DEMO_LOCATIONS, seedListings } from '../public/domain/catalog.mjs';
 import { validateListing } from '../public/domain/model.mjs';
+import { normalizeContactEmail } from '../public/domain/contact.mjs';
+import { activeIdentity, ApiError, checkedContactEmail, createAccountApi, freshSessionId, notificationTarget, requireIdentity } from './identity.mjs';
 
 const SESSION_COOKIE = 'retrouve_session';
 const SESSION_AGE = 60 * 60 * 24 * 365;
@@ -7,14 +9,6 @@ const MAX_REQUEST_BYTES = 512 * 1024;
 const MAX_IMAGE_BYTES = 350 * 1024;
 const MAX_MESSAGE_LENGTH = 2_000;
 const methodsWithBody = ['POST', 'PATCH'];
-
-class ApiError extends Error {
-  constructor(status, code, fields) {
-    super(code);
-    this.status = status;
-    this.fields = fields;
-  }
-}
 
 export function initialState({ demo = true, now = new Date() } = {}) {
   const listings = demo ? seedListings(now).map(listing => ({
@@ -25,12 +19,13 @@ export function initialState({ demo = true, now = new Date() } = {}) {
   return { demo, listings, threads: [] };
 }
 
-function listingView({ owner, ...listing }, session) {
+function listingView({ owner, contactEmail, contactLocale, ...listing }, identity) {
   // Older demo databases can use the curated public landmarks without a write.
   if (listing.demo === true && !Object.hasOwn(listing, 'location') && Object.hasOwn(DEMO_LOCATIONS, listing.id)) {
     listing.location = DEMO_LOCATIONS[listing.id];
   }
-  return { ...listing, mine: owner === session };
+  const mine = owner === identity;
+  return { ...listing, mine, ...(mine ? { hasContact: Boolean(contactEmail) } : {}) };
 }
 
 function threadView(thread, listing, session) {
@@ -63,9 +58,7 @@ function sessionFrom(request) {
       return { id: value, fresh: false };
     }
   }
-  const bytes = crypto.getRandomValues(new Uint8Array(32));
-  const id = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
-  return { id, fresh: true };
+  return { id: freshSessionId(), fresh: true };
 }
 
 function sessionCookie(id, secure) {
@@ -149,43 +142,67 @@ function assertSameOrigin(request, url, publicOrigin) {
   }
 }
 
-export function createApi({ store, now = () => new Date(), publicOrigin, secureCookies = false, onError = console.error }) {
-  async function route(request, url, session) {
+export function createApi({ store, now = () => new Date(), publicOrigin, secureCookies = false, onError = console.error, mail, demoAuth = false }) {
+  const accountRoute = createAccountApi({ store, now, mail, demoAuth });
+
+  async function sendMessageNotification(target, threadId, messageId, origin) {
+    if (!mail || !target) return;
+    try {
+      await mail({ kind: 'message', ...target, threadId, idempotencyKey: messageId, origin });
+    } catch {
+      // The message is already stored. A delivery failure leaves the private inbox intact.
+    }
+  }
+
+  async function route(request, url, context, snapshot) {
     const { pathname } = url;
     const { method } = request;
+    const timestamp = now().getTime();
+    const principal = state => requireIdentity(state, context.id, timestamp);
+    if (methodsWithBody.includes(method)) assertSameOrigin(request, url, publicOrigin);
+    if (pathname === '/api/account' || pathname.startsWith('/api/account/')) {
+      return accountRoute({ pathname, method, snapshot, getBody: () => jsonBody(request), context, url });
+    }
     if (method === 'GET' && pathname === '/api/board') {
-      const { demo, listings } = await store.read();
-      return { demo, listings: listings.map(listing => listingView(listing, session)) };
+      const { demo, listings } = snapshot;
+      const { id } = principal(snapshot);
+      return { demo, listings: listings.map(listing => listingView(listing, id)) };
     }
 
     if (method === 'GET' && pathname === '/api/threads') {
-      const state = await store.read();
-      const listings = new Map(state.listings.map(listing => [listing.id, listing]));
-      const threads = state.threads.flatMap(thread => {
+      const { id } = principal(snapshot);
+      const listings = new Map(snapshot.listings.map(listing => [listing.id, listing]));
+      const threads = snapshot.threads.flatMap(thread => {
         const listing = listings.get(thread.listingId);
-        return listing && isParticipant(thread, listing, session) ? [threadView(thread, listing, session)] : [];
+        return listing && isParticipant(thread, listing, id) ? [threadView(thread, listing, id)] : [];
       });
       return { threads: threads.sort((first, second) => second.updatedAt.localeCompare(first.updatedAt)) };
     }
-
-    if (methodsWithBody.includes(method)) assertSameOrigin(request, url, publicOrigin);
 
     if (method === 'POST' && pathname === '/api/listings') {
       const body = await jsonBody(request);
       const created = now();
       const { value, errors } = validateListing(body, { now: created });
       if (Object.keys(errors).length) throw new ApiError(422, 'validation', errors);
-      const listing = {
-        ...value,
-        image: checkedImage(body.image),
-        id: crypto.randomUUID(),
-        createdAt: created.toISOString(),
-        status: 'open',
-        demo: false,
-        owner: session,
-      };
-      await store.update(state => state.listings.unshift(listing));
-      return { listing: listingView(listing, session) };
+      const image = checkedImage(body.image);
+      const listingId = crypto.randomUUID();
+      return store.update(state => {
+        const identity = principal(state);
+        const contactEmail = checkedContactEmail(body.contactEmail, identity);
+        const listing = {
+          ...value,
+          image,
+          contactEmail,
+          contactLocale: body.locale === 'en' ? 'en' : 'fr',
+          id: listingId,
+          createdAt: created.toISOString(),
+          status: 'open',
+          demo: false,
+          owner: identity.id,
+        };
+        state.listings.unshift(listing);
+        return { listing: listingView(listing, identity.id) };
+      });
     }
 
     const listingUpdate = /^\/api\/listings\/([\w-]+)$/.exec(pathname);
@@ -193,49 +210,72 @@ export function createApi({ store, now = () => new Date(), publicOrigin, secureC
       const body = await jsonBody(request);
       const updatesStatus = Object.hasOwn(body, 'status');
       const updatesLocation = Object.hasOwn(body, 'location');
+      const updatesContact = Object.hasOwn(body, 'contactEmail');
+      const contactEmail = updatesContact ? normalizeContactEmail(body.contactEmail) : undefined;
       const errors = {};
-      if ((updatesStatus || !updatesLocation) && body.status !== 'open' && body.status !== 'resolved') {
+      if ((updatesStatus || (!updatesLocation && !updatesContact)) && body.status !== 'open' && body.status !== 'resolved') {
         errors.status = 'invalid';
       }
       if (updatesLocation && body.location !== null) errors.location = 'invalid';
+      if (updatesContact && !contactEmail) errors.contactEmail = 'invalid';
       if (Object.keys(errors).length) throw new ApiError(422, 'validation', errors);
       return store.update(state => {
+        const identity = principal(state);
         const listing = findListing(state, listingUpdate[1]);
-        if (listing.owner !== session) throw new ApiError(404, 'not_found');
+        if (listing.owner !== identity.id) throw new ApiError(404, 'not_found');
         if (updatesStatus) listing.status = body.status;
         if (updatesLocation) delete listing.location;
-        return { listing: listingView(listing, session) };
+        if (updatesContact) listing.contactEmail = contactEmail;
+        return { listing: listingView(listing, identity.id) };
       });
     }
 
     const listingThread = /^\/api\/listings\/([\w-]+)\/threads$/.exec(pathname);
     if (method === 'POST' && listingThread) {
-      const message = checkedMessage(await jsonBody(request), now().toISOString(), session);
+      const body = await jsonBody(request);
       const id = crypto.randomUUID();
-      return store.update(state => {
+      const message = checkedMessage(body, now().toISOString(), principal(snapshot).id);
+      const { result, target } = await store.update(state => {
+        const identity = principal(state);
         const listing = findListing(state, listingThread[1]);
-        if (listing.owner === session) throw new ApiError(409, 'own_listing');
+        if (listing.owner === identity.id) throw new ApiError(409, 'own_listing');
         if (listing.status !== 'open') throw new ApiError(409, 'listing_closed');
-        if (state.threads.some(thread => thread.listingId === listing.id && thread.sender === session)) {
+        if (state.threads.some(thread => thread.listingId === listing.id && thread.sender === identity.id)) {
           throw new ApiError(409, 'thread_exists');
         }
-        const thread = { id, listingId: listing.id, sender: session, messages: [message] };
+        const contactEmail = checkedContactEmail(body.contactEmail, identity);
+        const contactLocale = body.locale === 'en' ? 'en' : 'fr';
+        const thread = { id, listingId: listing.id, sender: identity.id, contactEmail, contactLocale, messages: [message] };
         state.threads.push(thread);
-        return { thread: threadView(thread, listing, session) };
+        return {
+          result: { thread: threadView(thread, listing, identity.id) },
+          target: notificationTarget(state, listing.owner, listing.contactEmail, listing.contactLocale, timestamp),
+        };
       });
+      await sendMessageNotification(target, id, message.id, url.origin);
+      return result;
     }
 
     const threadMessage = /^\/api\/threads\/([\w-]+)\/messages$/.exec(pathname);
     if (method === 'POST' && threadMessage) {
-      const message = checkedMessage(await jsonBody(request), now().toISOString(), session);
-      return store.update(state => {
+      const message = checkedMessage(await jsonBody(request), now().toISOString(), principal(snapshot).id);
+      const { result, target } = await store.update(state => {
+        const identity = principal(state);
         const thread = state.threads.find(candidate => candidate.id === threadMessage[1]);
         if (!thread) throw new ApiError(404, 'not_found');
         const listing = findListing(state, thread.listingId);
-        if (!isParticipant(thread, listing, session)) throw new ApiError(404, 'not_found');
+        if (!isParticipant(thread, listing, identity.id)) throw new ApiError(404, 'not_found');
         thread.messages.push(message);
-        return { thread: threadView(thread, listing, session) };
+        let target = null;
+        if (thread.sender !== listing.owner) {
+          target = identity.id === listing.owner
+            ? notificationTarget(state, thread.sender, thread.contactEmail, thread.contactLocale, timestamp)
+            : notificationTarget(state, listing.owner, listing.contactEmail, listing.contactLocale, timestamp);
+        }
+        return { result: { thread: threadView(thread, listing, identity.id) }, target };
       });
+      await sendMessageNotification(target, result.thread.id, message.id, url.origin);
+      return result;
     }
 
     throw new ApiError(404, 'not_found');
@@ -243,11 +283,21 @@ export function createApi({ store, now = () => new Date(), publicOrigin, secureC
 
   return async request => {
     const url = new URL(request.url);
-    const session = sessionFrom(request);
     const headers = new Headers({ 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' });
-    if (session.fresh) headers.set('set-cookie', sessionCookie(session.id, secureCookies || url.protocol === 'https:'));
     try {
-      const result = await route(request, url, session.id);
+      const snapshot = await store.read();
+      const requested = sessionFrom(request);
+      const active = activeIdentity(snapshot, requested.id, now().getTime());
+      const context = {
+        id: requested.id,
+        setSession(id) {
+          this.id = id;
+          headers.set('set-cookie', sessionCookie(id, secureCookies || url.protocol === 'https:'));
+        },
+      };
+      if (!active) context.setSession(freshSessionId());
+      else if (requested.fresh) context.setSession(requested.id);
+      const result = await route(request, url, context, snapshot);
       const status = request.method === 'POST' ? 201 : 200;
       return Response.json(result, { status, headers });
     } catch (error) {

@@ -9,6 +9,7 @@ import { createAppServer } from '../server/index.mjs';
 const now = () => new Date('2026-02-17T15:00:00.000Z');
 const foundKeys = {
   type: 'found',
+  contactEmail: 'finder@example.test',
   title: 'Clés avec ruban rouge',
   category: 'keys',
   city: 'montreal',
@@ -33,7 +34,7 @@ function browser(origin, initialCookie) {
         headers: requestHeaders,
         body: typeof body === 'string' ? body : JSON.stringify(body),
       });
-      cookie ??= response.headers.get('set-cookie')?.split(';')[0];
+      cookie = response.headers.get('set-cookie')?.split(';')[0] ?? cookie;
       return { response, data: await response.json() };
     },
   };
@@ -52,7 +53,7 @@ async function fixture(context, options = {}) {
   });
 
   async function start() {
-    const server = await createAppServer({ ...options, dataFile, now, onError: error => assert.fail(error.stack) });
+    const server = await createAppServer({ ...options, dataFile, now: options.now ?? now, onError: error => assert.fail(error.stack) });
     servers.push(server);
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
@@ -87,7 +88,7 @@ test('separate browsers can post, contact one another, reply, and resolve a repo
   const threadPath = `/api/listings/${listing.id}/threads`;
   const self = await finder.request(threadPath, { method: 'POST', body: { text: 'My own listing' } });
   assert.equal(self.data.error, 'own_listing');
-  const claim = await claimant.request(threadPath, { method: 'POST', body: { text: 'Il y a trois clés et une étiquette gravée.' } });
+  const claim = await claimant.request(threadPath, { method: 'POST', body: { text: 'Il y a trois clés et une étiquette gravée.', contactEmail: 'claimant@example.test' } });
   assert.equal(claim.response.status, 201);
   assert.equal(claim.data.thread.messages[0].mine, true);
   assert.equal(claim.data.thread.messages[0].sender, undefined);
@@ -221,4 +222,103 @@ test('the board projects a curated location for older sample listings', async co
   const board = (await browser(restarted.origin).request('/api/board')).data.listings;
   assert.deepEqual(board.find(({ id }) => id === seeded.id).location, seeded.location);
   assert.ok(!Object.hasOwn(board.find(({ id }) => id === 'old-real-post'), 'location'));
+});
+
+
+test('guests must supply a private email to post or initiate a conversation', async context => {
+  const { origin } = await fixture(context, { demo: false });
+  const owner = browser(origin);
+  const claimant = browser(origin);
+  const { contactEmail, ...withoutEmail } = foundKeys;
+  const missing = await owner.request('/api/listings', { method: 'POST', body: withoutEmail });
+  assert.deepEqual(missing.data.fields, { contactEmail: 'required' });
+  const invalid = await owner.request('/api/listings', { method: 'POST', body: { ...withoutEmail, contactEmail: 'someone' } });
+  assert.deepEqual(invalid.data.fields, { contactEmail: 'invalid' });
+  const post = await owner.request('/api/listings', { method: 'POST', body: foundKeys });
+  assert.equal(post.data.listing.hasContact, true);
+  assert.equal(post.data.listing.contactEmail, undefined);
+  const outsiderView = await claimant.request('/api/board');
+  assert.doesNotMatch(JSON.stringify(outsiderView.data), /@example\.test|hasContact/);
+  const path = '/api/listings/' + post.data.listing.id + '/threads';
+  assert.deepEqual((await claimant.request(path, { method: 'POST', body: { text: 'A possible match' } })).data.fields, { contactEmail: 'required' });
+  const conversation = await claimant.request(path, { method: 'POST', body: { text: 'A possible match', contactEmail: 'second@example.test' } });
+  assert.equal(conversation.response.status, 201);
+  assert.doesNotMatch(JSON.stringify(conversation.data), /@example\.test/);
+  assert.doesNotMatch(JSON.stringify((await owner.request('/api/threads')).data), /@example\.test/);
+});
+
+test('passwordless demo login adopts guest activity, rotates the cookie, and restores data on another device', async context => {
+  let clock = now().getTime();
+  const { origin, dataFile } = await fixture(context, { demo: true, now: () => new Date(clock) });
+  const current = browser(origin);
+  const other = browser(origin);
+  const email = foundKeys.contactEmail;
+  const login = { email, mode: 'login' };
+  const listing = (await current.request('/api/listings', { method: 'POST', body: foundKeys })).data.listing;
+  const oldCookie = current.cookie;
+  await other.request('/api/account');
+
+  const sent = await current.request('/api/account/code', { method: 'POST', body: login });
+  const code = sent.data.demoCode;
+  assert.match(code, /^[A-Z2-9]{8}$/);
+  assert.doesNotMatch(await readFile(dataFile, 'utf8'), new RegExp('"code":"' + code + '"'));
+  const wrongDevice = await other.request('/api/account/verify', { method: 'POST', body: { ...login, code, adoptGuest: true } });
+  assert.equal(wrongDevice.data.error, 'invalid_code');
+  const successful = await current.request('/api/account/verify', { method: 'POST', body: { ...login, code, adoptGuest: true } });
+  assert.equal(successful.data.account.email, email);
+  assert.notEqual(current.cookie, oldCookie);
+  assert.equal((await current.request('/api/account/verify', { method: 'POST', body: { ...login, code } })).data.error, 'invalid_code');
+  assert.equal((await browser(origin, oldCookie).request('/api/board')).data.listings.find(item => item.id === listing.id).mine, false);
+
+  clock += 61_000;
+  const next = await other.request('/api/account/code', { method: 'POST', body: login });
+  await other.request('/api/account/verify', { method: 'POST', body: { ...login, code: next.data.demoCode } });
+  assert.equal((await other.request('/api/board')).data.listings.find(item => item.id === listing.id).mine, true);
+  await other.request('/api/account/logout', { method: 'POST', body: {} });
+  assert.equal((await other.request('/api/account')).data.account, null);
+  assert.equal((await other.request('/api/board')).data.listings.find(item => item.id === listing.id).mine, false);
+});
+
+test('mail dispatch requires a verified opted-in recipient and sends no private message text', async context => {
+  const deliveries = [];
+  let failed = false;
+  const mail = async envelope => {
+    if (failed && envelope.kind === 'message') throw new Error('Simulated delivery failure');
+    deliveries.push(envelope);
+  };
+  const { origin } = await fixture(context, { demo: false, mail });
+  const owner = browser(origin);
+  const partner = browser(origin);
+  const email = foundKeys.contactEmail;
+  const verify = { email, mode: 'verify' };
+  await owner.request('/api/account');
+  const optInEarly = await owner.request('/api/account', { method: 'PATCH', body: { emailNotifications: true } });
+  assert.equal(optInEarly.data.error, 'authentication_required');
+
+  const request = await owner.request('/api/account/code', { method: 'POST', body: verify });
+  assert.deepEqual(request.data, { sent: true });
+  assert.equal(deliveries[0].kind, 'code');
+  const guest = await owner.request('/api/account/verify', { method: 'POST', body: { ...verify, code: deliveries[0].code } });
+  assert.equal(guest.data.account, null);
+  assert.equal(guest.data.verifiedEmail, email);
+  assert.equal((await owner.request('/api/account', { method: 'PATCH', body: { emailNotifications: true } })).data.emailNotifications, true);
+
+  const posting = (await owner.request('/api/listings', { method: 'POST', body: foundKeys })).data.listing;
+  const path = '/api/listings/' + posting.id + '/threads';
+  const claim = await partner.request(path, { method: 'POST', body: { text: 'Secret identification detail', contactEmail: 'test-claim@example.test' } });
+  assert.equal(claim.response.status, 201);
+  assert.equal(deliveries.length, 2);
+  const [, notification] = deliveries;
+  assert.equal(notification.kind, 'message');
+  assert.equal(notification.to, email);
+  assert.equal(notification.threadId, claim.data.thread.id);
+  assert.doesNotMatch(JSON.stringify(notification), /Secret identification|test-claim@example\.test/);
+
+  const responsePath = '/api/threads/' + claim.data.thread.id + '/messages';
+  await owner.request(responsePath, { method: 'POST', body: { text: 'Reply to unverified partner' } });
+  assert.equal(deliveries.length, 2);
+  failed = true;
+  const reply = await partner.request(responsePath, { method: 'POST', body: { text: 'Reply survives failed notification' } });
+  assert.equal(reply.response.status, 201);
+  assert.match(JSON.stringify((await owner.request('/api/threads')).data), /Reply survives failed notification/);
 });

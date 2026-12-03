@@ -1,4 +1,5 @@
 import { createApi } from '../server/api.mjs';
+import { createResendMailer } from '../server/mail.mjs';
 import { assetContentTypes, securityHeaders } from '../server/http-headers.mjs';
 import { createD1Store } from './d1-store.mjs';
 
@@ -22,7 +23,9 @@ export function createWorker(files) {
       if (!url.pathname.startsWith('/api/')) return serveAsset(request, url, files);
       if (!env?.DB) return Response.json({ error: 'server_error' }, { status: 503, headers: securityHeaders });
       const store = createD1Store(env.DB, { demo: env.DEMO_MODE !== '0' });
-      const response = await createApi({ store, secureCookies: true })(request);
+      const publicOrigin = env.PUBLIC_ORIGIN || undefined;
+      const mail = createResendMailer({ apiKey: env.RESEND_API_KEY, from: env.MAIL_FROM, publicOrigin });
+      const response = await createApi({ store, secureCookies: true, publicOrigin, mail, demoAuth: env.DEMO_AUTH === '1' })(request);
       for (const [header, value] of Object.entries(securityHeaders)) response.headers.set(header, value);
       return response;
     },
