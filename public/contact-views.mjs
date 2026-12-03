@@ -2,6 +2,23 @@ import { CONTACT_EMAIL_MAX_LENGTH } from "./domain/contact.mjs";
 
 export const contactCopy = {
   fr: {
+    authPasswordRequired: "Connectez-vous avec le mot de passe de ce compte.",
+    authAlreadySignedIn: "Vous êtes déjà connecté.",
+    accountVerifyCurrent: "Vérifier ce courriel",
+    accountVerifyBack: "Revenir au compte",
+    passwordAccountMode: "Inscription ou connexion",
+    passwordRegister: "Créer un compte",
+    passwordLogin: "Se connecter",
+    passwordLabel: "Mot de passe",
+    passwordLengthNote: "Choisissez au moins 15 caractères.",
+    passwordAccountWorking: "Un instant…",
+    accountUnverifiedAs: "Connecté avec {email}. Courriel non vérifié.",
+    accountNotifyNeedsVerification: "Vérifiez votre courriel pour recevoir les avis.",
+    contactEmailOnAccount: "Votre courriel de compte sera utilisé pour ce contact.",
+    authEmailUnavailable: "Cette adresse ne peut pas servir à créer un compte. Essayez de vous connecter ou utilisez une autre adresse.",
+    authInvalidCredentials: "Le courriel ou le mot de passe est incorrect.",
+    authPasswordTooShort: "Choisissez un mot de passe d’au moins 15 caractères.",
+    authRegistered: "Votre compte est créé et vous êtes connecté.",
     accountTitle: "Compte et courriel",
     accountIntro: "Connectez-vous pour retrouver vos annonces et vos messages sur un autre appareil, ou vérifiez votre courriel en mode invité.",
     accountMode: "Choisir comment continuer",
@@ -54,6 +71,23 @@ export const contactCopy = {
     authDeliveryFailed: "Le code n’a pas pu être envoyé. Réessayez dans quelques instants."
   },
   en: {
+    authPasswordRequired: "Sign in with this account’s password.",
+    authAlreadySignedIn: "You’re already signed in.",
+    accountVerifyCurrent: "Verify this email",
+    accountVerifyBack: "Back to account",
+    passwordAccountMode: "Registration or sign-in",
+    passwordRegister: "Create an account",
+    passwordLogin: "Sign in",
+    passwordLabel: "Password",
+    passwordLengthNote: "Choose at least 15 characters.",
+    passwordAccountWorking: "Working…",
+    accountUnverifiedAs: "Signed in as {email}. Email unverified.",
+    accountNotifyNeedsVerification: "Verify your email to receive notifications.",
+    contactEmailOnAccount: "Your account email will be used for this contact.",
+    authEmailUnavailable: "This email can’t be used to create an account. Try signing in or use another address.",
+    authInvalidCredentials: "The email or password is incorrect.",
+    authPasswordTooShort: "Choose a password with at least 15 characters.",
+    authRegistered: "Your account is ready and you’re signed in.",
     accountTitle: "Account and email",
     accountIntro: "Sign in to access your listings and messages on another device, or verify your email as a guest.",
     accountMode: "Choose how to continue",
@@ -107,23 +141,29 @@ export const contactCopy = {
   }
 };
 
-function verifiedAddress(identity) {
+function contactAddress(identity) {
   return identity?.account?.email || identity?.verifiedEmail || "";
 }
 
-function emailField({ id, name, value, label, hint, required = false }, ui) {
+function hasVerifiedAddress(identity) {
+  return identity?.account ? identity.account.emailVerified === true : Boolean(identity?.verifiedEmail);
+}
+
+function emailField({ id, name, value, label, hint, required = false, autocomplete = "email" }, ui) {
   const { t, escape, error, invalid } = ui;
-  const fieldInvalid = invalid?.(name);
+  const scopedError = (markup) => markup?.replace("error-" + name, id + "-error");
+  const fieldInvalid = scopedError(invalid?.(name));
+  const fieldError = scopedError(error?.(name));
   const hintId = id + "-help";
   return `<div class="field"><label for="${id}">${t(label)}</label>
-    <input id="${id}" name="${name}" type="email" autocomplete="email" maxlength="${CONTACT_EMAIL_MAX_LENGTH}" value="${escape(value ?? "")}"${required ? " required" : ""}${fieldInvalid || (hint ? ` aria-describedby="${hintId}"` : "")}>
-    ${hint ? `<small id="${hintId}">${t(hint)}</small>` : ""}${error?.(name) ?? ""}</div>`;
+    <input id="${id}" name="${name}" type="email" autocomplete="${autocomplete}" autocapitalize="none" spellcheck="false" maxlength="${CONTACT_EMAIL_MAX_LENGTH}" value="${escape(value ?? "")}"${required ? " required" : ""}${fieldInvalid || (hint ? ` aria-describedby="${hintId}"` : "")}>
+    ${hint ? `<small id="${hintId}">${t(hint)}</small>` : ""}${fieldError ?? ""}</div>`;
 }
 
 function contactFields(state, ui, { id, value, hint }) {
   const { t } = ui;
-  if (verifiedAddress(state.identity)) {
-    return `<div class="field"><small>${t("contactEmailVerified")} ${t("accountPrivate")}</small>
+  if (contactAddress(state.identity)) {
+    return `<div class="field"><small>${t(hasVerifiedAddress(state.identity) ? "contactEmailVerified" : "contactEmailOnAccount")} ${t("accountPrivate")}</small>
       <small><a href="#account">${t("contactNotifyLink")}</a></small></div>`;
   }
 
@@ -186,31 +226,61 @@ function accountOptions(state, draft, ui) {
 function accountVerify(state, draft, ui) {
   const { t, escape, error, invalid } = ui;
   return `<form id="account-verify-form" class="panel post-form" novalidate>
-    <p id="account-code-help">${t("accountCodeHelp", { email: draft.email })}</p>
+    <p id="account-code-help">${t("accountCodeHelp", { email: draft.email || state.identity?.account?.email })}</p>
     ${draft.demoCode ? `<p class="tip account-code">${t("accountDemoCode")} <code>${escape(draft.demoCode)}</code></p>` : ""}
     <div class="field">
       <label for="account-code">${t("accountCodeLabel")}</label>
       <input id="account-code" name="code" type="text" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" maxlength="24" value="${escape(draft.code ?? "")}" required${invalid?.("code") || ' aria-describedby="account-code-help"'}>
       ${error?.("code") ?? ""}
     </div>
-    ${draft.mode === "login" ? checkbox({
+    ${draft.mode === "login" && draft.phase !== "account-verification" ? checkbox({
       id: "account-adopt-guest", name: "adoptGuest", label: "accountAdoptGuest", checked: draft.adoptGuest !== false
     }, t) : ""}
     <div class="account-actions">
       <button class="button primary" type="submit"${state.busy ? " disabled" : ""}>${t(state.busy ? "accountCodeSubmitting" : "accountCodeSubmit")}</button>
-      <button class="button secondary" type="button" data-action="account-restart"${state.busy ? " disabled" : ""}>${t("accountCodeRestart")}</button>
+      <button class="button secondary" type="button" data-action="account-restart"${state.busy ? " disabled" : ""}>${t(draft.phase === "account-verification" ? "accountVerifyBack" : "accountCodeRestart")}</button>
     </div>
+  </form>`;
+}
+
+function passwordForm(state, draft, ui) {
+  const { t, error, invalid } = ui;
+  const mode = draft.passwordMode === "login" || !state.identity?.passwordSignup ? "login" : "register";
+  const registering = mode === "register";
+  const label = registering ? "passwordRegister" : "passwordLogin";
+  return `<form id="account-password-form" class="panel post-form">
+    <fieldset class="account-mode">
+      <legend>${t("passwordAccountMode")}</legend>
+      ${[["register", "passwordRegister"], ["login", "passwordLogin"]].filter(([value]) => value === "login" || state.identity?.passwordSignup).map(([value, option]) => `<label class="account-option">
+        <input type="radio" name="passwordMode" value="${value}"${mode === value ? " checked" : ""}>
+        <span><strong>${t(option)}</strong></span>
+      </label>`).join("")}
+    </fieldset>
+    ${emailField({ id: "password-account-email", name: "email", autocomplete: "username", value: draft.email, label: "accountCodeEmail", required: true }, ui)}
+    <div class="field">
+      <label for="account-password">${t("passwordLabel")}</label>
+      <input id="account-password" name="password" type="password" autocomplete="${registering ? "new-password" : "current-password"}" maxlength="128"${registering ? ' minlength="15"' : ""} required${invalid?.("password") || (registering ? ' aria-describedby="password-length-note"' : "")}>
+      ${registering ? `<small id="password-length-note">${t("passwordLengthNote")}</small>` : ""}
+      ${error?.("password") ?? ""}
+    </div>
+    ${checkbox({
+      id: "password-adopt-guest", name: "adoptGuest", label: "accountAdoptGuest", checked: draft.adoptGuest !== false
+    }, t)}
+    <button class="button primary" type="submit"${state.busy ? " disabled" : ""}>${t(state.busy ? "passwordAccountWorking" : label)}</button>
   </form>`;
 }
 
 function accountPreferences(state, ui) {
   const { t } = ui;
   const identity = state.identity;
-  const canEnable = Boolean(identity.mailAvailable);
+  const isVerified = hasVerifiedAddress(identity);
+  const canEnable = isVerified && Boolean(identity.mailAvailable);
   const checked = identity.emailNotifications === true;
-  const address = verifiedAddress(identity);
+  const address = contactAddress(identity);
+  const addressLabel = identity.account ? (isVerified ? "accountSignedInAs" : "accountUnverifiedAs") : "accountGuestVerifiedAs";
+  const notice = isVerified ? (canEnable ? "accountNotifyHelp" : "accountNotifyUnavailable") : "accountNotifyNeedsVerification";
   return `<form id="account-prefs-form" class="panel post-form">
-    <div><p><strong>${t(identity.account ? "accountSignedInAs" : "accountGuestVerifiedAs", { email: address })}</strong></p>
+    <div><p><strong>${t(addressLabel, { email: address })}</strong></p>
       <p>${t("accountPrivate")}</p></div>
     <fieldset>
       <legend>${t("accountNotificationTitle")}</legend>
@@ -218,11 +288,12 @@ function accountPreferences(state, ui) {
         id: "account-notifications", name: "emailNotifications", label: "accountNotify", checked,
         disabled: state.busy || (!canEnable && !checked), describedBy: "account-notify-help"
       }, t)}
-      <p id="account-notify-help">${t(canEnable ? "accountNotifyHelp" : "accountNotifyUnavailable")}</p>
+      <p id="account-notify-help">${t(notice)}</p>
     </fieldset>
     <div class="account-actions">
       <button class="button primary" type="submit"${state.busy || (!canEnable && !checked) ? " disabled" : ""}>${t("accountNotifySave")}</button>
       ${!identity.account && (identity.mailAvailable || identity.demoAuth) ? `<button class="button secondary" type="button" data-action="account-upgrade" ${state.busy ? "disabled" : ""}>${t("accountUpgrade")}</button>` : ""}
+      ${identity.account && !isVerified && identity.mailAvailable ? `<button class="button secondary" type="button" data-action="account-verify-current"${state.busy ? " disabled" : ""}>${t("accountVerifyCurrent")}</button>` : ""}
       <button class="button secondary" type="button" data-action="account-logout"${state.busy ? " disabled" : ""}>${t(identity.account ? "accountLogout" : "accountClearGuest")}</button>
     </div>
   </form>`;
@@ -234,9 +305,14 @@ export function accountPage(state, ui) {
   const draft = state.authDraft ?? {};
   let content = `<p class="notice" role="status">${t("authMailUnavailable")}</p>`;
   if (state.identityLoading) content = `<p role="status">${t("loading")}</p>`;
-  else if (draft.phase === "code") content = accountVerify(state, draft, ui);
+  else if (draft.phase === "code" || draft.phase === "account-verification") content = accountVerify(state, draft, ui);
   else if (draft.phase === "upgrade") content = accountOptions(state, draft, ui);
-  else if (verifiedAddress(identity)) content = accountPreferences(state, ui);
+  else if (contactAddress(identity)) content = accountPreferences(state, ui);
+  else if (identity?.passwordSignup || identity?.passwordLogin) {
+    const password = passwordForm(state, draft, ui);
+    const code = identity.mailAvailable || identity.demoAuth ? accountOptions(state, draft, ui) : "";
+    content = `<div class="account-methods">${password}${code}</div>`;
+  }
   else if (identity?.mailAvailable || identity?.demoAuth) content = accountOptions(state, draft, ui);
 
   return `<section class="container inner-page" aria-labelledby="account-heading">

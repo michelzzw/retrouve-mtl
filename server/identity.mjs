@@ -1,4 +1,5 @@
 import { normalizeContactEmail } from '../public/domain/contact.mjs';
+import { passwordPolicy } from './passwords.mjs';
 
 export class ApiError extends Error {
   constructor(status, code, fields) {
@@ -11,6 +12,7 @@ export class ApiError extends Error {
 const HOUR = 3_600_000;
 const CODE_AGE = 10 * 60_000;
 const CODE_COOLDOWN = 60_000;
+const PASSWORD_WINDOW = 15 * 60_000;
 const SESSION_AGE = 30 * 24 * HOUR;
 const GUEST_SESSION_AGE = 365 * 24 * HOUR;
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -35,7 +37,9 @@ export function activeIdentity(state, sessionId, timestamp) {
     id: account?.id ?? session?.guestId ?? sessionId,
     account,
     session,
-    verifiedEmail: account?.email ?? session?.verifiedEmail ?? null,
+    verifiedEmail: account
+      ? account.emailVerified === false ? null : account.email
+      : session?.verifiedEmail ?? null,
     emailNotifications: Boolean(account?.emailNotifications ?? session?.emailNotifications),
     locale: account?.locale ?? session?.locale,
   };
@@ -48,7 +52,10 @@ export function requireIdentity(state, sessionId, timestamp) {
 }
 
 export function checkedContactEmail(value, identity, field = 'contactEmail') {
-  if ((value == null || value === '') && identity.verifiedEmail) return identity.verifiedEmail;
+  if (value == null || value === '') {
+    const privateEmail = identity.account?.email ?? identity.verifiedEmail;
+    if (privateEmail) return privateEmail;
+  }
   const email = normalizeContactEmail(value);
   if (!email) throw new ApiError(422, 'validation', { [field]: value == null || value === '' ? 'required' : 'invalid' });
   return email;
@@ -57,6 +64,7 @@ export function checkedContactEmail(value, identity, field = 'contactEmail') {
 export function notificationTarget(state, actorId, email, locale, timestamp) {
   if (!email) return null;
   const account = state.accounts?.find(entry => entry.id === actorId);
+  if (account?.emailVerified === false) return null;
   const guest = state.sessions?.find(entry => !entry.accountId && !entry.revoked && entry.expiresAt > timestamp
     && (entry.guestId ?? entry.id) === actorId && entry.verifiedEmail === email);
   const identity = account ?? guest;
@@ -77,13 +85,15 @@ function rotateSession(state, current, next, timestamp) {
   putSession(state, next);
 }
 
-function accountView(identity, state, mail, demoAuth) {
+function accountView(identity, state, mail, demoAuth, passwordHasher, allowPasswordSignup) {
   return {
-    account: identity.account ? { email: identity.account.email } : null,
+    account: identity.account ? { email: identity.account.email, emailVerified: identity.account.emailVerified !== false } : null,
     verifiedEmail: identity.verifiedEmail,
     emailNotifications: identity.emailNotifications,
     mailAvailable: Boolean(mail),
     demoAuth: Boolean(demoAuth && state.demo),
+    passwordSignup: Boolean(passwordHasher && allowPasswordSignup),
+    passwordLogin: Boolean(passwordHasher),
   };
 }
 
@@ -126,19 +136,114 @@ function adoption(state, guestId, accountId) {
   }
 }
 
-export function createAccountApi({ store, now, mail, demoAuth }) {
+function enterAccount(state, sessionId, current, account, nextId, adoptGuest, timestamp) {
+  if (adoptGuest && !current.account) adoption(state, current.id, account.id);
+  const guest = current.account ? current.session.returnGuest : adoptGuest ? null : {
+    id: current.id, email: current.verifiedEmail, notifications: current.emailNotifications, locale: current.locale,
+  };
+  rotateSession(state, sessionId, {
+    id: nextId, accountId: account.id, expiresAt: timestamp + SESSION_AGE, returnGuest: guest,
+  }, timestamp);
+}
+
+function accountForEmail(state, email) {
+  const address = email.toLowerCase();
+  return state.accounts?.find(account => account.email.toLowerCase() === address);
+}
+
+function passwordInputs(body, registering) {
+  const email = normalizeContactEmail(body.email)?.toLowerCase();
+  const { password, locale = 'fr', adoptGuest = false } = body;
+  const errors = {};
+  if (!email) errors.email = body.email ? 'invalid' : 'required';
+  const passwordError = registering
+    ? passwordPolicy(password)
+    : typeof password !== 'string' || !password ? 'required' : password.length > 256 ? 'tooLong' : null;
+  if (passwordError) errors.password = passwordError;
+  if (!LOCALES.has(locale)) errors.locale = 'invalid';
+  if (typeof adoptGuest !== 'boolean') errors.adoptGuest = 'invalid';
+  if (Object.keys(errors).length) throw new ApiError(422, 'validation', errors);
+  return { email, password, locale, adoptGuest };
+}
+
+function reservePasswordAttempt(state, { id, email, sessionId, timestamp, registering }) {
+  const history = state.challenges ?? [];
+  const retained = history.filter(entry => entry.mode === 'password-attempt' && entry.createdAt > timestamp - PASSWORD_WINDOW);
+  const perSession = retained.filter(entry => entry.sessionId === sessionId);
+  if (retained.length >= 120 || retained.filter(entry => entry.email === email).length >= 8
+    || perSession.length >= 12 || (registering && perSession.filter(entry => entry.registering).length >= 3)) {
+    throw new ApiError(429, 'rate_limited');
+  }
+  const expired = new Set(history.filter(entry => entry.mode === 'password-attempt'
+    && entry.createdAt <= timestamp - PASSWORD_WINDOW).slice(0, 15).map(entry => entry.id));
+  state.challenges = history.filter(entry => !expired.has(entry.id));
+  state.challenges.push({ id, email, sessionId, registering, mode: 'password-attempt', createdAt: timestamp });
+}
+
+function canVerifyAccount(identity, email, demo) {
+  return identity.account?.emailVerified === false && !demo
+    && identity.account.email.toLowerCase() === email.toLowerCase();
+}
+
+export function createAccountApi({ store, now, mail, demoAuth, passwordHasher, allowPasswordSignup = false }) {
   return async function accountRoute({ pathname, method, snapshot, getBody, context, url }) {
     const timestamp = now().getTime();
     const initial = requireIdentity(snapshot, context.id, timestamp);
-    const view = (identity, state) => accountView(identity, state, mail, demoAuth);
+    const view = (identity, state) => accountView(identity, state, mail, demoAuth, passwordHasher, allowPasswordSignup);
 
     if (method === 'GET' && pathname === '/api/account') return view(initial, snapshot);
+
+    if (method === 'POST' && (pathname === '/api/account/register' || pathname === '/api/account/login-password')) {
+      const registering = pathname === '/api/account/register';
+      if (!passwordHasher || (registering && !allowPasswordSignup)) throw new ApiError(404, 'not_found');
+      if (initial.account) throw new ApiError(409, 'already_signed_in');
+      const { email, password, locale, adoptGuest } = passwordInputs(await getBody(), registering);
+      const attempt = { id: crypto.randomUUID(), email, sessionId: context.id, timestamp, registering };
+      const existing = await store.update(state => {
+        const current = requireIdentity(state, context.id, timestamp);
+        if (current.account) throw new ApiError(409, 'already_signed_in');
+        reservePasswordAttempt(state, attempt);
+        return accountForEmail(state, email);
+      });
+
+      let passwordRecord;
+      if (registering) {
+        if (existing) throw new ApiError(409, 'email_unavailable');
+        passwordRecord = await passwordHasher.hash(password);
+      } else if (!await passwordHasher.verify(password, existing?.password)) {
+        throw new ApiError(401, 'invalid_credentials');
+      }
+
+      const nextId = freshSessionId();
+      const result = await store.update(state => {
+        const current = requireIdentity(state, context.id, timestamp);
+        if (current.account) throw new ApiError(409, 'already_signed_in');
+        let account = accountForEmail(state, email);
+        if (registering) {
+          if (account) throw new ApiError(409, 'email_unavailable');
+          account = {
+            id: 'account-' + crypto.randomUUID(), email, emailVerified: false, password: passwordRecord,
+            locale, emailNotifications: false,
+          };
+          state.accounts ??= [];
+          state.accounts.push(account);
+        } else if (account?.id !== existing.id || account.password?.hash !== existing.password.hash) {
+          throw new ApiError(401, 'invalid_credentials');
+        }
+        enterAccount(state, context.id, current, account, nextId, adoptGuest, timestamp);
+        return view(requireIdentity(state, nextId, timestamp), state);
+      });
+      context.setSession(nextId);
+      return result;
+    }
 
     if (method === 'POST' && pathname === '/api/account/code') {
       const { email, mode, locale } = codeInputs(await getBody());
       const demo = Boolean(demoAuth && snapshot.demo && /@example\.test$/i.test(email));
       if (!demo && !mail) throw new ApiError(503, 'mail_unavailable');
-      if (mode === 'verify' && initial.account) throw new ApiError(409, 'already_signed_in');
+      if (mode === 'verify' && initial.account && !canVerifyAccount(initial, email, demo)) {
+        throw new ApiError(409, 'already_signed_in');
+      }
 
       const id = crypto.randomUUID();
       const code = newCode();
@@ -146,7 +251,7 @@ export function createAccountApi({ store, now, mail, demoAuth }) {
       await store.update(state => {
         requireIdentity(state, context.id, timestamp);
         const past = state.challenges ?? [];
-        const recent = past.filter(entry => entry.createdAt > timestamp - HOUR);
+        const recent = past.filter(entry => entry.mode !== 'password-attempt' && entry.createdAt > timestamp - HOUR);
         const addressRequests = recent.filter(entry => entry.email.toLowerCase() === email.toLowerCase());
         const sessionRequests = recent.filter(entry => entry.sessionId === context.id);
         if (recent.length >= 1000 || addressRequests.length >= 5 || sessionRequests.length >= 5
@@ -157,7 +262,7 @@ export function createAccountApi({ store, now, mail, demoAuth }) {
         const expired = past.filter(entry => entry.createdAt <= timestamp - HOUR).slice(0, 15).map(entry => entry.id);
         state.challenges = past.filter(entry => !expired.includes(entry.id));
         state.challenges.push({
-          id, email, mode, locale, hash, sessionId: context.id,
+          id, email, mode, locale, hash, sessionId: context.id, demo,
           createdAt: timestamp, expiresAt: timestamp + CODE_AGE, attempts: 0,
         });
       });
@@ -197,7 +302,11 @@ export function createAccountApi({ store, now, mail, demoAuth }) {
           if (outstanding.sessionId === context.id) outstanding.consumed = true;
         }
         if (mode === 'verify') {
-          if (current.account) throw new ApiError(409, 'already_signed_in');
+          if (current.account) {
+            if (!canVerifyAccount(current, email, entry.demo)) throw new ApiError(409, 'already_signed_in');
+            current.account.emailVerified = true;
+            return { view: view(requireIdentity(state, context.id, timestamp), state) };
+          }
           putSession(state, {
             id: context.id, guestId: current.id, verifiedEmail: email,
             emailNotifications: current.verifiedEmail === email && current.emailNotifications,
@@ -208,6 +317,8 @@ export function createAccountApi({ store, now, mail, demoAuth }) {
 
         state.accounts ??= [];
         let account = state.accounts.find(candidate => candidate.email === email);
+        const unverified = accountForEmail(state, email);
+        if (unverified?.emailVerified === false) return { passwordRequired: true };
         if (!account) {
           account = {
             id: accountId, email, locale: entry.locale,
@@ -215,16 +326,11 @@ export function createAccountApi({ store, now, mail, demoAuth }) {
           };
           state.accounts.push(account);
         }
-        if (adoptGuest && !current.account) adoption(state, current.id, account.id);
-        const guest = current.account ? current.session.returnGuest : adoptGuest ? null : {
-          id: current.id, email: current.verifiedEmail, notifications: current.emailNotifications, locale: current.locale,
-        };
-        rotateSession(state, context.id, {
-          id: nextId, accountId: account.id, expiresAt: timestamp + SESSION_AGE, returnGuest: guest,
-        }, timestamp);
+        enterAccount(state, context.id, current, account, nextId, adoptGuest, timestamp);
         return { view: view(requireIdentity(state, nextId, timestamp), state), nextId };
       });
       if (!result) throw new ApiError(422, 'invalid_code');
+      if (result.passwordRequired) throw new ApiError(409, 'password_required');
       if (result.nextId) context.setSession(result.nextId);
       return result.view;
     }

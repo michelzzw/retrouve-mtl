@@ -1,10 +1,12 @@
 import { createServer } from 'node:http';
-import { readFile } from 'node:fs/promises';
-import { extname, relative, resolve, sep } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { dirname, extname, relative, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createApi } from './api.mjs';
 import { createResendMailer } from './mail.mjs';
+import { createPasswordHasher } from './passwords.mjs';
 import { assetContentTypes, securityHeaders } from './http-headers.mjs';
 import { createFileStore } from './storage.mjs';
 
@@ -87,9 +89,13 @@ export async function createAppServer({
   secureCookies = false,
   mail,
   demoAuth = demo,
+  passwordHasher,
+  allowPasswordSignup = false,
 } = {}) {
   const store = await createFileStore(dataFile, { demo, now: now() });
-  const api = createApi({ store, now, publicOrigin, secureCookies, onError, mail, demoAuth });
+  const api = createApi({
+    store, now, publicOrigin, secureCookies, onError, mail, demoAuth, passwordHasher, allowPasswordSignup,
+  });
   const allowWrite = createWriteLimiter();
 
   return createServer(async (req, res) => {
@@ -127,16 +133,45 @@ export async function createAppServer({
   });
 }
 
+async function loadDemoPepper(dataFile) {
+  const path = dataFile + '.password-pepper';
+  try {
+    return (await readFile(path, 'utf8')).trim();
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
+  await mkdir(dirname(path), { recursive: true });
+  const pepper = randomBytes(32).toString('hex');
+  try {
+    await writeFile(path, pepper, { mode: 0o600, flag: 'wx', flush: true });
+    return pepper;
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    return (await readFile(path, 'utf8')).trim();
+  }
+}
+
 async function main() {
   const host = process.env.HOST ?? '127.0.0.1';
   const port = Number(process.env.PORT ?? '4173');
   if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('PORT must be between 1 and 65535.');
   const publicOrigin = process.env.PUBLIC_ORIGIN ? new URL(process.env.PUBLIC_ORIGIN).origin : undefined;
   const mail = createResendMailer({ apiKey: process.env.RESEND_API_KEY, from: process.env.MAIL_FROM, publicOrigin });
+  const dataFile = process.env.DATA_FILE ?? DEFAULT_DATA_FILE;
+  const localDemo = process.env.DEMO_MODE !== '0' && ['127.0.0.1', '::1', 'localhost'].includes(host);
+  const allowPasswordSignup = process.env.PASSWORD_SIGNUP === '1' || (localDemo && process.env.PASSWORD_SIGNUP !== '0');
+  const pepper = process.env.PASSWORD_PEPPER ?? (localDemo ? await loadDemoPepper(dataFile) : undefined);
+  const passwordHasher = createPasswordHasher(pepper);
+  if (allowPasswordSignup && !passwordHasher) throw new Error('Configure a password pepper before enabling registration.');
+  if (passwordHasher && !localDemo && !publicOrigin?.startsWith('https:')) {
+    throw new Error('Password accounts require an HTTPS public origin outside localhost.');
+  }
   const server = await createAppServer({
     mail,
+    passwordHasher,
+    allowPasswordSignup,
     demoAuth: process.env.DEMO_AUTH !== '0' && process.env.DEMO_MODE !== '0',
-    dataFile: process.env.DATA_FILE,
+    dataFile,
     demo: process.env.DEMO_MODE !== '0',
     publicOrigin,
     secureCookies: process.env.SECURE_COOKIES === '1' || Boolean(publicOrigin?.startsWith('https://')),

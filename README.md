@@ -25,11 +25,11 @@ The browsing and claim flow draws on familiar patterns documented by [iLost](htt
 
 ## Compte et courriel / Account and email
 
-Guest users can publish and start conversations with a private email address. **Account and email** offers passwordless access to the same listings and inbox on another device. During sign-in, you can add this browser’s guest activity to the account. Guests can also verify an email for notifications without creating an account.
+Guest users can publish and start conversations with a private email address. **Account and email** supports email-and-password registration in the test deployment without requiring an email code. Sign in using the same credentials on another device to access the same listings and inbox. Email code login is also available when configured. During sign-in, you can add this browser’s guest activity to the account. Guests can also verify an email for notifications without creating an account.
 
 The demo can show a single-use code for a fictional `@example.test` address. Open Account and email, choose **Use an account**, and try `radio@example.test`. A real address cannot receive a demo code. Real email delivery is optional and is disabled until the sender is configured. The private inbox works independently.
 
-For live verification and optional new-message alerts, configure `RESEND_API_KEY` as a runtime secret and set `MAIL_FROM` to a sender on a [verified domain](https://resend.com/docs/dashboard/domains/introduction). Set `PUBLIC_ORIGIN` to the trusted HTTPS website origin so alerts link to the correct inbox. Set `DEMO_AUTH=0` when launching a real service. Users must verify and opt in to message alerts. Notification messages omit the private conversation text.
+For live verification and optional new-message alerts, configure `RESEND_API_KEY` as a runtime secret and set `MAIL_FROM` to a sender on a [verified domain](https://resend.com/docs/dashboard/domains/introduction). Set `PUBLIC_ORIGIN` to the trusted HTTPS website origin so alerts link to the correct inbox. Set `DEMO_AUTH=0` when launching a real service. For password registration, set `PASSWORD_SIGNUP=1` and store a stable, randomly generated 32-byte hexadecimal secret as `PASSWORD_PEPPER`. Set `PASSWORD_SIGNUP=0` to close registration while allowing existing password holders to sign in. Keep the password secret in the deployment secret store. For localhost demos, the server creates its own ignored secret beside the data file. Password accounts must separately verify their mailbox and opt in to message alerts. Notification messages omit the private conversation text.
 
 ## Localisation / Location
 

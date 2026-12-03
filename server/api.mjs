@@ -142,8 +142,11 @@ function assertSameOrigin(request, url, publicOrigin) {
   }
 }
 
-export function createApi({ store, now = () => new Date(), publicOrigin, secureCookies = false, onError = console.error, mail, demoAuth = false }) {
-  const accountRoute = createAccountApi({ store, now, mail, demoAuth });
+export function createApi({
+  store, now = () => new Date(), publicOrigin, secureCookies = false, onError = console.error,
+  mail, demoAuth = false, passwordHasher, allowPasswordSignup = false,
+}) {
+  const accountRoute = createAccountApi({ store, now, mail, demoAuth, passwordHasher, allowPasswordSignup });
 
   async function sendMessageNotification(target, threadId, messageId, origin) {
     if (!mail || !target) return;

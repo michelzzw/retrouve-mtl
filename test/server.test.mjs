@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createAppServer } from '../server/index.mjs';
+import { createPasswordHasher } from '../server/passwords.mjs';
 
 const now = () => new Date('2026-02-17T15:00:00.000Z');
 const foundKeys = {
@@ -321,4 +322,72 @@ test('mail dispatch requires a verified opted-in recipient and sends no private 
   const reply = await partner.request(responsePath, { method: 'POST', body: { text: 'Reply survives failed notification' } });
   assert.equal(reply.response.status, 201);
   assert.match(JSON.stringify((await owner.request('/api/threads')).data), /Reply survives failed notification/);
+});
+
+test('password registration accepts a standard email without mail, keeps it private, and restores account state on a new device', async context => {
+  const passwordHasher = createPasswordHasher('12'.repeat(32));
+  const { origin, dataFile } = await fixture(context, { demo: false, passwordHasher, allowPasswordSignup: true });
+  const first = browser(origin);
+  const second = browser(origin);
+  const email = 'registration-only@example.net';
+  const password = 'a long test-only passphrase';
+  const credentials = { email, password, locale: 'en' };
+  const publicPage = (await first.request('/api/account')).data;
+  assert.equal(publicPage.passwordSignup, true);
+  assert.equal(publicPage.mailAvailable, false);
+  const oldCookie = first.cookie;
+  const short = await first.request('/api/account/register', { method: 'POST', body: { ...credentials, password: 'short' } });
+  assert.equal(short.data.fields.password, 'passwordTooShort');
+  const signed = await first.request('/api/account/register', { method: 'POST', body: credentials });
+  assert.equal(signed.response.status, 201);
+  assert.deepEqual(signed.data.account, { email, emailVerified: false });
+  assert.equal(signed.data.verifiedEmail, null);
+  assert.notEqual(first.cookie, oldCookie);
+  assert.equal((await first.request('/api/account', { method: 'PATCH', body: { emailNotifications: true } })).data.error, 'authentication_required');
+
+  const { contactEmail, ...body } = foundKeys;
+  const saved = (await first.request('/api/listings', { method: 'POST', body })).data.listing;
+  assert.equal(saved.mine, true);
+  assert.equal(saved.hasContact, true);
+
+  const duplicate = await second.request('/api/account/register', { method: 'POST', body: { ...credentials, email: email.toUpperCase() } });
+  assert.equal(duplicate.data.error, 'email_unavailable');
+  const wrong = await second.request('/api/account/login-password', { method: 'POST', body: { ...credentials, password: 'an incorrect test passphrase' } });
+  assert.equal(wrong.data.error, 'invalid_credentials');
+  const other = await second.request('/api/account/login-password', { method: 'POST', body: { ...credentials, email: email.toUpperCase() } });
+  assert.equal(other.data.account.email, email);
+  const board = (await second.request('/api/board')).data.listings;
+  assert.ok(board.find(item => item.id === saved.id).mine);
+  assert.doesNotMatch(JSON.stringify(board), /registration-only@example\.net/);
+
+  const raw = await readFile(dataFile, 'utf8');
+  assert.ok(!raw.includes(password));
+  assert.match(JSON.parse(raw).accounts[0].password.hash, /^[a-f0-9]{64}$/);
+});
+
+test('email codes cannot enter a password account until its signed-in owner verifies the mailbox', async context => {
+  const deliveries = [];
+  let clock = now().getTime();
+  const { origin } = await fixture(context, {
+    demo: false, now: () => new Date(clock), allowPasswordSignup: true,
+    passwordHasher: createPasswordHasher('56'.repeat(32)), mail: async envelope => { deliveries.push(envelope); },
+  });
+  const owner = browser(origin);
+  const other = browser(origin);
+  const credentials = { email: 'owner-verification@example.net', password: 'a different long test password' };
+  await owner.request('/api/account/register', { method: 'POST', body: credentials });
+  const byCode = { email: credentials.email, mode: 'login' };
+  await other.request('/api/account/code', { method: 'POST', body: byCode });
+  const rejected = await other.request('/api/account/verify', {
+    method: 'POST', body: { ...byCode, code: deliveries.at(-1).code },
+  });
+  assert.equal(rejected.data.error, 'password_required');
+  assert.equal((await other.request('/api/account')).data.account, null);
+
+  clock += 61_000;
+  const verify = { email: credentials.email, mode: 'verify' };
+  await owner.request('/api/account/code', { method: 'POST', body: verify });
+  const confirmed = await owner.request('/api/account/verify', { method: 'POST', body: { ...verify, code: deliveries.at(-1).code } });
+  assert.equal(confirmed.data.account.emailVerified, true);
+  assert.equal(confirmed.data.verifiedEmail, credentials.email);
 });
