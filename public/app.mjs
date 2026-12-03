@@ -1,0 +1,379 @@
+
+import { createViews, hash } from "./views.mjs";
+import { copy, translate } from "./i18n.mjs";
+import { serviceDate } from "./domain/catalog.mjs";
+import { validateListing } from "./domain/model.mjs";
+
+const app = document.querySelector("#app");
+const announcement = document.querySelector("#announcement");
+const preferenceKey = "retrouve-ui-language";
+const pages = new Set(["board", "post", "listing", "inbox", "mine", "guide"]);
+const types = new Set(["lost", "found"]);
+const defaultFilters = () => ({ query: "", city: "", category: "", type: "" });
+const defaultDraft = (type = "lost") => ({
+  type, title: "", description: "", category: "", city: "", area: "", eventDate: serviceDate(),
+  languageChoice: "", language: "", image: ""
+});
+
+function getLocale() {
+  try {
+    const value = localStorage.getItem(preferenceKey);
+    if (value === "fr" || value === "en") return value;
+  } catch {
+    // Language can still be changed for this visit.
+  }
+  return "fr";
+}
+
+function route() {
+  const [page = "", id = ""] = location.hash.slice(1).split("/");
+  return { page: pages.has(page) ? page : "board", id: /^[\w-]+$/.test(id) ? id : "" };
+}
+
+const state = {
+  locale: getLocale(), route: route(), filters: defaultFilters(), listings: [], threads: [],
+  demo: false, draft: defaultDraft(), fieldErrors: {}, error: "", photoStatus: "", messageDraft: "",
+  boardStatus: "loading", inboxStatus: "idle", busy: false
+};
+if (state.route.page === "post" && types.has(state.route.id)) state.draft.type = state.route.id;
+
+const views = createViews(state);
+let toastTimer;
+let photoRequest = 0;
+let boardRequest = 0;
+let inboxRequest = 0;
+
+function render() {
+  document.documentElement.lang = state.locale === "fr" ? "fr-CA" : "en-CA";
+  document.title = translate(state.locale, "pageTitle");
+  app.innerHTML = views.render();
+}
+
+function renderResults() {
+  const results = document.querySelector("#results");
+  if (results) results.innerHTML = views.boardResults();
+}
+
+function announce(key) {
+  clearTimeout(toastTimer);
+  announcement.className = "toast";
+  announcement.textContent = translate(state.locale, key);
+  toastTimer = setTimeout(() => {
+    announcement.className = "sr-only";
+    announcement.textContent = "";
+  }, 3600);
+}
+
+class RequestError extends Error {
+  constructor(body) {
+    super(body.error ?? "server_error");
+    this.fields = body.fields ?? {};
+  }
+}
+
+async function api(path, options = {}) {
+  const response = await fetch("./api/" + path, {
+    method: options.method ?? "GET",
+    headers: options.body ? { "Content-Type": "application/json" } : undefined,
+    body: options.body ? JSON.stringify(options.body) : undefined,
+    cache: "no-store"
+  });
+  const data = await response.json();
+  if (!response.ok) throw new RequestError(data);
+  return data;
+}
+
+async function loadBoard() {
+  const request = ++boardRequest;
+  try {
+    const data = await api("board");
+    if (request !== boardRequest) return;
+    state.listings = data.listings;
+    state.demo = data.demo;
+    state.boardStatus = "ready";
+  } catch {
+    if (request === boardRequest) state.boardStatus = "error";
+  } finally {
+    if (request === boardRequest && ["board","mine","listing"].includes(state.route.page)) render();
+  }
+}
+
+async function loadInbox({ quietly = false } = {}) {
+  const request = ++inboxRequest;
+  if (!quietly && state.inboxStatus !== "ready") state.inboxStatus = "loading";
+  try {
+    const { threads } = await api("threads");
+    if (request !== inboxRequest) return;
+    const changed = JSON.stringify(state.threads) !== JSON.stringify(threads);
+    const hadData = state.inboxStatus === "ready";
+    state.threads = threads;
+    state.inboxStatus = "ready";
+    if (state.route.page === "inbox" && (changed || !hadData || !quietly)) render();
+  } catch {
+    if (request !== inboxRequest || quietly) return;
+    state.error = "failed";
+    state.inboxStatus = "error";
+    if (state.route.page === "inbox") render();
+  }
+}
+
+async function refresh() {
+  state.error = "";
+  if (state.route.page === "inbox") {
+    await loadInbox();
+  } else {
+    await loadBoard();
+  }
+}
+
+function cacheListing(listing) {
+  state.listings = [listing, ...state.listings.filter((previous) => previous.id !== listing.id)];
+}
+
+function cacheThread(thread) {
+  state.threads = [thread, ...state.threads.filter((previous) => previous.id !== thread.id)];
+}
+
+function go(page, id) {
+  const target = hash(page, id);
+  if (location.hash === target) render();
+  else location.hash = target;
+}
+
+function translateError(error, form) {
+  const errors = Object.fromEntries(Object.entries(error.fields ?? {}).filter(([, code]) => Object.hasOwn(copy[state.locale], code)));
+  state.fieldErrors = form === "post-form" ? errors : {};
+  if (Object.keys(state.fieldErrors).length) return "inputErrors";
+  if (error.message === "listing_closed") return "closed";
+  if (error.message === "rate_limited") return "rateLimited";
+  if (["own_listing", "not_found", "thread_exists"].includes(error.message)) return "unavailableAction";
+  return "failed";
+}
+
+async function submit(form) {
+  if (state.busy) return;
+  const origin = location.hash;
+  const page = state.route.page;
+  const onOrigin = () => origin === location.hash && page === state.route.page;
+  const formId = form.id;
+  let payload;
+  if (formId === "post-form") {
+    if (state.photoStatus === "photoProcessing") return;
+    const draft = state.draft;
+    payload = { ...draft, language: draft.languageChoice === "other" ? draft.language : draft.languageChoice };
+    delete payload.languageChoice;
+    const { errors } = validateListing(payload);
+    state.fieldErrors = errors;
+    if (Object.keys(errors).length) {
+      state.error = "inputErrors";
+      render();
+      app.querySelector("[aria-invalid]")?.focus();
+      return;
+    }
+  } else {
+    payload = { text: state.messageDraft.trim() };
+    if (payload.text.length < 2) {
+      const input = form.querySelector("textarea");
+      input.setCustomValidity(translate(state.locale, "invalid"));
+      input.reportValidity();
+      return;
+    }
+  }
+
+  const listingId = state.route.id;
+  const threadId = form.dataset.thread;
+  state.error = "";
+  state.busy = true;
+  render();
+  try {
+    if (formId === "post-form") {
+      const { listing } = await api("listings", { method: "POST", body: payload });
+      cacheListing(listing);
+      state.draft = defaultDraft();
+      state.photoStatus = "";
+      if (onOrigin()) go("listing", listing.id);
+      announce("posted");
+    } else if (formId === "contact-form") {
+      let thread;
+      try {
+        ({ thread } = await api("listings/" + listingId + "/threads", { method: "POST", body: payload }));
+      } catch (error) {
+        if (error.message !== "thread_exists") throw error;
+        const data = await api("threads");
+        thread = data.threads.find((item) => item.listingId === listingId);
+        if (!thread) throw error;
+        ({ thread } = await api("threads/" + thread.id + "/messages", { method: "POST", body: payload }));
+      }
+      cacheThread(thread);
+      if (onOrigin()) go("inbox", thread.id);
+      state.messageDraft = "";
+      announce("sent");
+    } else {
+      const { thread } = await api("threads/" + threadId + "/messages", { method: "POST", body: payload });
+      cacheThread(thread);
+      state.messageDraft = "";
+      announce("sent");
+    }
+  } catch (error) {
+    if (onOrigin()) state.error = translateError(error, formId);
+  } finally {
+    state.busy = false;
+    if (onOrigin()) render();
+  }
+}
+
+async function changeStatus(status) {
+  if (state.busy) return;
+  const id = state.route.id;
+  state.busy = true;
+  state.error = "";
+  render();
+  try {
+    const data = await api("listings/" + id, { method: "PATCH", body: { status } });
+    cacheListing(data.listing);
+    announce("updated");
+  } catch (error) {
+    state.error = translateError(error);
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
+async function prepareImage(file) {
+  if (!["image/jpeg", "image/png", "image/webp"].includes(file.type) || file.size > 10 * 1024 * 1024) throw new Error("Invalid file");
+  const bitmap = await createImageBitmap(file);
+  try {
+    const canvas = document.createElement("canvas");
+    const context = canvas.getContext("2d");
+    if (!context) throw new Error("Missing canvas");
+    for (const [longSide, quality] of [[1100, .79], [820, .71], [600, .64], [450, .57]]) {
+      const scale = Math.min(1, longSide / Math.max(bitmap.width, bitmap.height));
+      canvas.width = Math.max(1, Math.floor(bitmap.width * scale));
+      canvas.height = Math.max(1, Math.floor(bitmap.height * scale));
+      context.fillStyle = "#ffffff";
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      const data = canvas.toDataURL("image/jpeg", quality);
+      if (data.length <= 465_000) return data;
+    }
+    throw new Error("Image too large");
+  } finally {
+    bitmap.close();
+  }
+}
+
+async function selectPhoto(file) {
+  if (!file) return;
+  const request = ++photoRequest;
+  state.photoStatus = "photoProcessing";
+  state.draft.image = "";
+  render();
+  try {
+    const image = await prepareImage(file);
+    if (request !== photoRequest) return;
+    state.draft.image = image;
+    state.photoStatus = "photoReady";
+  } catch {
+    if (request !== photoRequest) return;
+    state.photoStatus = "photoError";
+  }
+  if (state.route.page === "post") render();
+}
+
+addEventListener("hashchange", () => {
+  state.route = route();
+  if (state.route.page === "post" && types.has(state.route.id)) state.draft.type = state.route.id;
+  state.fieldErrors = {};
+  state.error = "";
+  state.messageDraft = "";
+  render();
+  document.querySelector("#main")?.focus({ preventScroll: true });
+  scrollTo(0, 0);
+  if (state.route.page === "inbox") void ready.then(() => loadInbox());
+});
+
+app.addEventListener("input", ({ target }) => {
+  if (target.id === "search") {
+    state.filters.query = target.value;
+    renderResults();
+  } else if (target.id === "filter-city" || target.id === "filter-category") {
+    state.filters[target.id === "filter-city" ? "city" : "category"] = target.value;
+    renderResults();
+  } else if (target.form?.id === "post-form" && target.name !== "image") {
+    state.draft[target.name] = target.value;
+    if (target.name === "languageChoice") {
+      render();
+      document.querySelector("#post-languageChoice")?.focus();
+    }
+  } else if (target.name === "text") {
+    state.messageDraft = target.value;
+    target.setCustomValidity("");
+  }
+});
+
+app.addEventListener("change", ({ target }) => {
+  if (target.id === "post-image") void selectPhoto(target.files[0]);
+});
+
+app.addEventListener("submit", (event) => {
+  event.preventDefault();
+  void submit(event.target);
+});
+
+app.addEventListener("click", async (event) => {
+  const button = event.target.closest("[data-action]");
+  if (!button) return;
+  const { action, value } = button.dataset;
+  if (action === "skip") {
+    event.preventDefault();
+    document.querySelector("#main")?.focus();
+  } else if (action === "language") {
+    state.locale = state.locale === "fr" ? "en" : "fr";
+    try {
+      localStorage.setItem(preferenceKey, state.locale);
+    } catch {
+      // Language can still be changed for this visit.
+    }
+    render();
+    app.querySelector('[data-action="language"]')?.focus();
+  } else if (action === "filter-type") {
+    state.filters.type = value;
+    app.querySelectorAll('[data-action="filter-type"]').forEach((item) => item.setAttribute("aria-pressed", String(item.dataset.value === value)));
+    renderResults();
+  } else if (action === "clear") {
+    state.filters = defaultFilters();
+    render();
+    app.querySelector("#search")?.focus();
+  } else if (action === "draft-type") {
+    state.draft.type = value;
+    render();
+    app.querySelector('[data-action="draft-type"][aria-pressed="true"]')?.focus();
+  } else if (action === "remove-photo") {
+    photoRequest += 1;
+    state.draft.image = "";
+    state.photoStatus = "";
+    render();
+    app.querySelector("#post-image")?.focus();
+  } else if (action === "refresh") {
+    await refresh();
+  } else if (action === "status") {
+    await changeStatus(value);
+  } else if (action === "share") {
+    try {
+      await navigator.clipboard.writeText(location.href);
+      announce("copied");
+    } catch {
+      window.prompt(translate(state.locale, "copyFallback"), location.href);
+    }
+  }
+});
+
+render();
+const ready = loadBoard();
+if (state.route.page === "inbox") void ready.then(() => loadInbox());
+setInterval(() => {
+  if (state.route.page === "inbox" && !state.busy && !state.messageDraft && !document.hidden) {
+    void loadInbox({ quietly: true });
+  }
+}, 12000);
