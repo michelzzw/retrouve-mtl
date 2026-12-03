@@ -2,6 +2,7 @@
 import { icon } from "./icons.mjs";
 import { translate } from "./i18n.mjs";
 import { CATEGORIES, CITIES, SERVICE_TIME_ZONE, serviceDate } from "./domain/catalog.mjs";
+import { NEARBY_RADII_KM, nearbyListings } from "./domain/geo.mjs";
 import { LISTING_LIMITS, rankMatches, filterListings } from "./domain/model.mjs";
 
 export function escape(value = "") {
@@ -11,13 +12,17 @@ export function escape(value = "") {
 }
 
 export const hash = (page, id) => "#" + page + (id ? "/" + encodeURIComponent(id) : "");
-const reasonKeys = { category: "reasonCategory", place: "reasonPlace", nearby: "reasonNearby", date: "reasonDate", words: "reasonWords" };
+const reasonKeys = { category: "reasonCategory", place: "reasonPlace", nearby: "reasonNearby", gps: "reasonGps", date: "reasonDate", words: "reasonWords" };
 const validLanguage = /^[a-zA-Z0-9-]{1,63}$/;
 
 export function createViews(state) {
   const t = (key, args) => escape(translate(state.locale, key, args));
   const active = (page) => state.route.page === page ? ' aria-current="page"' : "";
   const local = state.locale === "fr" ? "fr-CA" : "en-CA";
+  const distanceLabel = (kilometres) => {
+    const wholeKilometres = new Intl.NumberFormat(local).format(Math.max(1, Math.round(kilometres)));
+    return t("geoDistance", { n: wholeKilometres });
+  };
   const catalogLabel = (entries, id) => entries.find((entry) => entry.id === id)?.label[state.locale] ?? "";
   const place = (listing) => escape([listing.area, catalogLabel(CITIES, listing.city)].filter(Boolean).join(" · "));
   const category = (listing) => escape(catalogLabel(CATEGORIES, listing.category));
@@ -85,11 +90,12 @@ export function createViews(state) {
       </div>
     </div></section>`;
   }
-  function card(listing, reasons = []) {
+  function card(listing, reasons = [], distanceKm = null) {
     return `<article class="listing-card"><a class="card-link" href="${hash("listing", listing.id)}" aria-label="${escape(listing.title)}">
       <div class="card-image">${picture(listing)}<div class="image-badges">${badge(listing)}${listing.demo ? `<span class="badge sample">${t("demo")}</span>` : ""}</div></div>
       <div class="card-body"><p class="eyebrow">${category(listing)}</p><h3${postLanguage(listing)} dir="auto">${escape(listing.title)}</h3>
         <p class="meta card-place">${locationLine(listing)}</p><p class="meta">${icon("calendar")}<time datetime="${escape(listing.eventDate)}">${date(listing.eventDate)}</time></p>
+        ${distanceKm === null ? "" : `<p class="meta listing-distance">${icon("pin")}${distanceLabel(distanceKm)}</p>`}
         ${reasons.length ? `<div class="reason-row" aria-label="${t("matchReasons")}">${reasons.filter((reason) => reasonKeys[reason]).map((reason) => `<span>${t(reasonKeys[reason])}</span>`).join("")}</div>` : ""}
       </div></a></article>`;
   }
@@ -99,13 +105,35 @@ export function createViews(state) {
   function errorPanel() {
     return `<div class="empty">${notice("failed")}<button class="button secondary" data-action="refresh">${t("retry")}</button></div>`;
   }
+  function geoFeedback(status, id) {
+    if (!status) return "";
+    const informative = status === "geoFinding" || status === "geoAttached" || status === "geoRemoved";
+    return `<p id="${id}" class="geo-feedback${informative ? "" : " geo-feedback-error"}" role="${informative ? "status" : "alert"}">${t(status)}</p>`;
+  }
+  function nearbyControls() {
+    const { nearby, radiusKm, boardStatus } = state.geo ?? {};
+    const finding = boardStatus === "geoFinding";
+    const clearAction = nearby ? "geoClear" : (finding ? "geoCancel" : "geoDismiss");
+    return `<div class="nearby-controls" id="board-location">
+      <button type="button" class="button secondary nearby-button" data-action="geo-nearby" aria-describedby="nearby-help" ${finding ? "disabled" : ""}>${icon("pin")}${t(nearby ? "geoRefresh" : "geoNear")}</button>
+      ${nearby ? `<div class="select-icon plain nearby-radius"><label class="sr-only" for="filter-radius">${t("geoRadius")}</label>
+        <select id="filter-radius" aria-describedby="nearby-help">${NEARBY_RADII_KM.map((radius) => `<option value="${radius}"${radius === radiusKm ? " selected" : ""}>${t("geoRadiusOption", { n: radius })}</option>`).join("")}</select>${icon("chevron", "chev")}</div>` : ""}
+      ${nearby || boardStatus ? `<button type="button" class="button secondary" data-action="geo-clear">${t(clearAction)}</button>` : ""}
+    </div>`;
+  }
   function boardResults() {
     if (state.boardStatus === "loading") return `<div class="empty" role="status">${t("loading")}</div>`;
     if (state.boardStatus === "error") return errorPanel();
     const filtered = filterListings(state.listings, { ...state.filters, status: "open" });
-    if (!filtered.length) return `<div class="empty">${icon("search")}<h3>${t("noResults")}</h3><p>${t("noResultsBody")}</p><button class="button secondary" data-action="clear">${t("clear")}</button></div>`;
-    return `<p class="result-count" role="status">${t(filtered.length === 1 ? "itemCount" : "itemCountMany", {n: filtered.length})}</p>
-      <div class="card-grid">${filtered.map((listing) => card(listing)).join("")}</div>`;
+    const nearby = state.geo?.nearby;
+    const results = nearby ? nearbyListings(filtered, nearby, state.geo.radiusKm) : filtered.map((listing) => ({ listing, distanceKm: null }));
+    if (!results.length) {
+      return `<div class="empty">${icon("search")}<h3>${t(nearby ? "geoEmpty" : "noResults")}</h3>
+        <p>${t(nearby ? "geoEmptyHelp" : "noResultsBody")}</p>
+        <button type="button" class="button secondary" data-action="${nearby ? "geo-clear" : "clear"}">${t(nearby ? "geoClear" : "clear")}</button></div>`;
+    }
+    return `<p class="result-count" role="status">${t(results.length === 1 ? "itemCount" : "itemCountMany", { n: results.length })}</p>
+      <div class="card-grid">${results.map(({ listing, distanceKm }) => card(listing, [], distanceKm)).join("")}</div>`;
   }
   function board() {
     const { query, city, category: kind, type } = state.filters;
@@ -120,7 +148,9 @@ export function createViews(state) {
       </div>
       <div class="board-controls"><div class="segments" role="group" aria-label="${t("type")}">
         ${[["","all"],["lost","lostPlural"],["found","foundPlural"]].map(([value,key]) => `<button class="segment" data-action="filter-type" data-value="${value}" aria-pressed="${value === type}">${t(key)}</button>`).join("")}
-      </div><button class="icon-button" aria-label="${t("refresh")}" title="${t("refresh")}" data-action="refresh">${icon("refresh")}</button></div>
+      </div><div class="board-control-actions">${nearbyControls()}<button type="button" class="icon-button" aria-label="${t("refresh")}" title="${t("refresh")}" data-action="refresh">${icon("refresh")}</button></div></div>
+      <p id="nearby-help" class="${state.geo?.nearby ? "nearby-help" : "sr-only"}">${t("geoNearbyHelp")}</p>
+      ${geoFeedback(state.geo?.boardStatus, "nearby-status")}
       <div id="results">${boardResults()}</div></section>`;
   }
   function section(title, intro, content) {
@@ -128,6 +158,8 @@ export function createViews(state) {
   }
   function listingForm() {
     const d = state.draft;
+    const geoStatus = state.geo?.postStatus;
+    const finding = geoStatus === "geoFinding";
     const input = (field, label, hint, limit) => `<div class="field"><label for="post-${field}">${t(label)}</label><input id="post-${field}" name="${field}" dir="auto" value="${escape(d[field])}" placeholder="${t(hint)}" maxlength="${limit}" required${invalid(field)}>${error(field)}</div>`;
     const select = (field, label, entries) => `<div class="field"><label for="post-${field}">${t(label)}</label><div class="select-icon plain"><select id="post-${field}" name="${field}" required${invalid(field)}>${options(entries, d[field], "pick")}</select>${icon("chevron", "chev")}</div>${error(field)}</div>`;
     return section("newTitle", "newIntro", `<form class="panel post-form" id="post-form" novalidate>
@@ -139,6 +171,17 @@ export function createViews(state) {
       <div class="field"><label for="post-description">${t("desc")}</label><textarea id="post-description" name="description" dir="auto" placeholder="${t("descHint")}" maxlength="${LISTING_LIMITS.description}" required${invalid("description")}>${escape(d.description)}</textarea>${error("description")}</div>
       <div class="form-cols">${select("category","category",CATEGORIES)}${select("city","city",CITIES)}</div>
       <div class="form-cols">${input("area","area","areaHint",LISTING_LIMITS.area)}<div class="field"><label for="post-eventDate">${t("eventDate")}</label><input id="post-eventDate" name="eventDate" type="date" value="${escape(d.eventDate)}" max="${serviceDate()}" required${invalid("eventDate")}>${error("eventDate")}</div></div>
+      <fieldset class="post-location" id="post-location" aria-describedby="post-geo-help">
+        <legend>${t("geoPostLabel")}</legend>
+        <p id="post-geo-help">${t("geoPostHelp")}</p>
+        <div class="post-location-controls">
+          ${d.location ? `<span class="geo-tagged">${icon("check")}${t("geoTagged")}</span>` :
+            `<button type="button" class="button secondary" data-action="geo-post" aria-describedby="post-geo-help" ${finding || state.busy ? "disabled" : ""}>${icon("pin")}${t("geoUse")}</button>`}
+          ${d.location || finding ? `<button type="button" class="button secondary" data-action="geo-remove-draft" ${state.busy ? "disabled" : ""}>${t(finding ? "geoCancel" : "geoDetach")}</button>` : ""}
+        </div>
+        ${geoStatus === "geoAttached" && d.location ? "" : geoFeedback(geoStatus, "post-geo-status")}
+        ${error("location")}
+      </fieldset>
       <div class="form-cols"><div class="field"><label for="post-languageChoice">${t("languageOfPost")}</label><div class="select-icon plain"><select id="post-languageChoice" name="languageChoice">
         <option value="">${t("languageAutomatic")}</option><option value="fr" ${d.languageChoice === "fr" ? "selected" : ""}>Français</option><option value="en" ${d.languageChoice === "en" ? "selected" : ""}>English</option><option value="other" ${d.languageChoice === "other" ? "selected" : ""}>${t("otherLanguage")}</option>
       </select>${icon("chevron", "chev")}</div><small>${t("languageHint")}</small></div>
@@ -147,7 +190,7 @@ export function createViews(state) {
         ${state.photoStatus ? `<p role="status">${t(state.photoStatus)}</p>` : ""}
         ${d.image ? `<div class="photo-preview"><img src="${imgPath(d)}" alt=""><button class="button secondary" data-action="remove-photo" type="button">${t("removePhoto")}</button></div>` : ""}</div>
       <p class="tip">${icon("shield")}${t("publicHint")}</p>
-      <button type="submit" class="button primary" ${state.busy || state.photoStatus === "photoProcessing" ? "disabled" : ""}>${t(state.busy ? "publishing" : "publish")}</button></form>`);
+      <button type="submit" class="button primary" ${state.busy || finding || state.photoStatus === "photoProcessing" ? "disabled" : ""}>${t(state.busy ? "publishing" : "publish")}</button></form>`);
   }
   function detail() {
     if (state.boardStatus === "loading") return `<div class="container empty">${t("loading")}</div>`;
@@ -162,11 +205,13 @@ export function createViews(state) {
         <div class="detail-badges">${badge(listing)}${listing.demo ? `<span class="badge sample">${t("demo")}</span>` : ""}<span class="eyebrow">${category(listing)}</span></div>
         <h1${postLanguage(listing)} dir="auto">${escape(listing.title)}</h1>
         <p class="meta">${locationLine(listing)}</p><p class="meta">${icon("calendar")}<time datetime="${escape(listing.eventDate)}">${date(listing.eventDate, true)}</time></p>
+        ${listing.location ? `<p class="meta listing-distance">${icon("pin")}${t("geoTagged")}</p>` : ""}
         <hr><h2>${t("listingDetails")}</h2><p class="original-text"${postLanguage(listing)} dir="auto">${escape(listing.description)}</p>
         <button class="button secondary" data-action="share">${icon("share")}${t("share")}</button></div></article>
         <aside class="panel contact-panel">
           ${state.error ? notice(state.error) : ""}
-          ${listing.mine ? `<h2>${t("myPosts")}</h2><p>${t("sessionNote")}</p><button class="button primary" data-action="status" data-value="${listing.status === "open" ? "resolved" : "open"}" ${state.busy ? "disabled" : ""}>${t(listing.status === "open" ? "markResolved" : "reopen")}</button>` :
+          ${listing.mine ? `<h2>${t("myPosts")}</h2><p>${t("sessionNote")}</p><button class="button primary" data-action="status" data-value="${listing.status === "open" ? "resolved" : "open"}" ${state.busy ? "disabled" : ""}>${t(listing.status === "open" ? "markResolved" : "reopen")}</button>
+            ${listing.location ? `<button type="button" class="button secondary" data-action="geo-remove-listing" ${state.busy ? "disabled" : ""}>${t("geoDetach")}</button>` : ""}` :
             listing.status === "resolved" ? `<h2>${t("resolved")}</h2><p>${t("closed")}</p>` :
             `<h2>${t(contactTitle)}</h2><p>${t(listing.type === "found" ? "contactHint" : "contactNoteLost")}</p>
             ${listing.demo ? `<p class="tip">${icon("shield")}${t("demoSeed")}</p>` : ""}

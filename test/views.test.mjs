@@ -59,7 +59,7 @@ test('possible matches show localized labels explaining each suggestion', () => 
     assert.ok(html.includes('href="#listing/example-keys-lost"'));
     assert.ok(html.includes('Brass keys with a red tag'));
     assert.ok(html.includes(`aria-label="${translate(locale, 'matchReasons')}"`));
-    for (const reason of ['reasonCategory', 'reasonPlace', 'reasonDate', 'reasonWords']) {
+    for (const reason of ['reasonCategory', 'reasonGps', 'reasonDate', 'reasonWords']) {
       assert.ok(html.includes(`<span>${translate(locale, reason)}</span>`), reason);
     }
   }
@@ -91,4 +91,64 @@ test('a valid unfinished draft retains fields and selected options after a langu
     assert.doesNotMatch(html, /aria-invalid="true"/);
   }
   assert.equal(state.draft, draft);
+});
+
+const nearbyPoint = { lat: 45.5, lng: -73.56, accuracyMeters: 1000 };
+
+test('nearby board sorts located listings and keeps the viewer coordinates out of the markup', () => {
+  const close = { ...examples[0], id: 'test-close', location: nearbyPoint };
+  const distant = { ...examples[0], id: 'test-distant', location: { ...nearbyPoint, lat: 45.54 } };
+  const outside = { ...examples[0], id: 'test-outside', location: { ...nearbyPoint, lat: 46 } };
+  const untagged = { ...examples[0], id: 'test-untagged', location: undefined };
+  const state = viewState({
+    locale: 'en', route: { page: 'board' }, filters: {}, listings: [distant, untagged, outside, close],
+    geo: { nearby: { lat: 45.501234, lng: -73.560432, accuracyMeters: 35 }, radiusKm: 5 },
+  });
+  const views = createViews(state);
+  const html = views.render();
+  assert.match(html, /data-action="geo-nearby"[^>]*>.*Refresh my location/);
+  assert.match(html, /<option value="5" selected>5 km/);
+  assert.match(html, /Only listings with a location are shown/);
+  assert.match(html, /test-close[\s\S]+test-distant/);
+  assert.match(html, /About \d+ km away/);
+  assert.doesNotMatch(html, /test-untagged|test-outside|45\.501234|73\.560432/);
+  state.geo.radiusKm = 2;
+  assert.doesNotMatch(views.boardResults(), /test-distant/);
+  state.listings = [outside];
+  assert.match(views.boardResults(), /No listings with a location in this radius/);
+  assert.match(views.boardResults(), /data-action="geo-clear"/);
+});
+
+test('GPS is optional on the post form and tagged location removal is visible to its owner', () => {
+  const listing = { ...examples[0], location: nearbyPoint, mine: true };
+  const state = viewState({
+    locale: 'en', route: { page: 'post' }, draft: { ...listing, location: undefined },
+    geo: { postStatus: 'geoFinding' },
+  });
+  const views = createViews(state);
+  let html = views.render();
+  assert.match(html, /Approximate location \(optional\)/);
+  assert.match(html, /data-action="geo-post"[^>]*disabled/);
+  assert.match(html, /data-action="geo-remove-draft"[^>]*>Cancel location lookup/);
+  assert.match(html, /id="post-geo-status"[^>]*role="status"/);
+  assert.match(html, /type="submit"[^>]*disabled/);
+  state.geo.postStatus = 'geoDenied';
+  html = views.render();
+  assert.match(html, /id="post-geo-status"[^>]*role="alert"/);
+  assert.match(html, /Your browser blocked location access/);
+  assert.doesNotMatch(html, /type="submit"[^>]*disabled/);
+  state.draft.location = nearbyPoint;
+  state.geo.postStatus = 'geoAttached';
+  html = views.render();
+  assert.match(html, /Approximate location attached/);
+  assert.match(html, /data-action="geo-remove-draft"[^>]*>Remove location/);
+  assert.doesNotMatch(html, /73\.56/);
+
+  state.route = { page: 'listing', id: listing.id };
+  state.listings = [listing];
+  assert.match(views.render(), /data-action="geo-remove-listing"/);
+  listing.mine = false;
+  html = views.render();
+  assert.match(html, /Approximate location attached/);
+  assert.doesNotMatch(html, /data-action="geo-remove-listing"|73\.56/);
 });

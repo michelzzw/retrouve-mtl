@@ -46,6 +46,16 @@ test('validation rejects blank, too-long and impossible fields', () => {
   assert.equal(validateListing({ ...input, eventDate: '2026-12-03' }, { now: NOW }).errors.eventDate, 'future');
 });
 
+test('listing location is optional and the validator emits only an approximate point', () => {
+  const input = get('example-keys-lost');
+  const raw = { lat: 45.525391, lng: -73.574127, accuracyMeters: 12, timestamp: 123 };
+  assert.deepEqual(validateListing({ ...input, location: raw }, { now: NOW }).value.location, {
+    lat: 45.53, lng: -73.57, accuracyMeters: 1_000,
+  });
+  assert.equal(validateListing({ ...input, location: {} }, { now: NOW }).errors.location, 'invalid');
+  assert.equal(validateListing({ ...input, location: null }, { now: NOW }).value.location, undefined);
+});
+
 test('French and English candidates meet through item vocabulary, place names and dates', () => {
   for (const [left, right] of [
     ['example-keys', 'example-keys-lost'],
@@ -56,7 +66,7 @@ test('French and English candidates meet through item vocabulary, place names an
     const reverse = rankMatches(get(right), demo);
     assert.equal(forward[0]?.listing.id, right);
     assert.equal(reverse[0]?.listing.id, left);
-    assert.deepEqual(forward[0].reasons, ['category', 'place', 'date', 'words']);
+    assert.deepEqual(forward[0].reasons, ['category', left === 'example-keys' ? 'gps' : 'place', 'date', 'words']);
     assert.ok(forward[0].score >= 85 && forward[0].score <= 100);
     assert.equal(reverse[0].score, forward[0].score);
   }
@@ -79,9 +89,22 @@ test('same-direction, resolved, unrelated, distant, and implausibly early candid
 
 test('nearby municipalities need stronger textual evidence', () => {
   const subject = get('example-keys-lost');
-  const candidate = { ...get('example-keys'), city: 'longueuil', area: 'Parc St. Mark' };
+  const candidate = { ...get('example-keys'), city: 'longueuil', area: 'Parc St. Mark', location: null };
   assert.ok(rankMatches(subject, [candidate])[0].reasons.includes('nearby'));
   assert.deepEqual(rankMatches(subject, [{ ...candidate, title: 'Objet trouvé', description: 'Près du parc' }]), []);
+});
+
+test('nearby GPS tags bridge unrelated place names, with text fallback when tags are uncertain or absent', () => {
+  const subject = get('example-keys-lost');
+  const candidate = { ...get('example-keys'), city: 'other', area: 'Parc des voisins' };
+  assert.ok(rankMatches(subject, [candidate])[0].reasons.includes('gps'));
+  assert.deepEqual(rankMatches(subject, [{ ...candidate, location: null }]), []);
+
+  const fallback = { ...get('example-keys'), location: { ...subject.location, accuracyMeters: 5_000 } };
+  const uncertainSubject = { ...subject, location: { ...subject.location, accuracyMeters: 5_000 } };
+  assert.ok(rankMatches(uncertainSubject, [fallback])[0].reasons.includes('place'));
+  const farAway = { ...fallback, location: { lat: 46.82, lng: -71.23, accuracyMeters: 1_000 } };
+  assert.deepEqual(rankMatches(subject, [farAway]), []);
 });
 
 test('a post in another language can match shared terms without translation', () => {

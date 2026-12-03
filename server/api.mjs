@@ -1,4 +1,4 @@
-import { seedListings } from '../public/domain/catalog.mjs';
+import { DEMO_LOCATIONS, seedListings } from '../public/domain/catalog.mjs';
 import { validateListing } from '../public/domain/model.mjs';
 
 const SESSION_COOKIE = 'retrouve_session';
@@ -26,6 +26,10 @@ export function initialState({ demo = true, now = new Date() } = {}) {
 }
 
 function listingView({ owner, ...listing }, session) {
+  // Older demo databases can use the curated public landmarks without a write.
+  if (listing.demo === true && !Object.hasOwn(listing, 'location') && Object.hasOwn(DEMO_LOCATIONS, listing.id)) {
+    listing.location = DEMO_LOCATIONS[listing.id];
+  }
   return { ...listing, mine: owner === session };
 }
 
@@ -184,14 +188,22 @@ export function createApi({ store, now = () => new Date(), publicOrigin, secureC
       return { listing: listingView(listing, session) };
     }
 
-    const listingStatus = /^\/api\/listings\/([\w-]+)$/.exec(pathname);
-    if (method === 'PATCH' && listingStatus) {
-      const { status } = await jsonBody(request);
-      if (status !== 'open' && status !== 'resolved') throw new ApiError(422, 'validation', { status: 'invalid' });
+    const listingUpdate = /^\/api\/listings\/([\w-]+)$/.exec(pathname);
+    if (method === 'PATCH' && listingUpdate) {
+      const body = await jsonBody(request);
+      const updatesStatus = Object.hasOwn(body, 'status');
+      const updatesLocation = Object.hasOwn(body, 'location');
+      const errors = {};
+      if ((updatesStatus || !updatesLocation) && body.status !== 'open' && body.status !== 'resolved') {
+        errors.status = 'invalid';
+      }
+      if (updatesLocation && body.location !== null) errors.location = 'invalid';
+      if (Object.keys(errors).length) throw new ApiError(422, 'validation', errors);
       return store.update(state => {
-        const listing = findListing(state, listingStatus[1]);
+        const listing = findListing(state, listingUpdate[1]);
         if (listing.owner !== session) throw new ApiError(404, 'not_found');
-        listing.status = status;
+        if (updatesStatus) listing.status = body.status;
+        if (updatesLocation) delete listing.location;
         return { listing: listingView(listing, session) };
       });
     }

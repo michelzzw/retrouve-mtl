@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -59,7 +59,7 @@ async function fixture(context, options = {}) {
     return { origin: `http://127.0.0.1:${server.address().port}`, server };
   }
 
-  return { ...await start(), start };
+  return { ...await start(), dataFile, start };
 }
 
 test('separate browsers can post, contact one another, reply, and resolve a report', async context => {
@@ -157,6 +157,68 @@ test('the HTTP server serves the app shell and blocks access to its data file', 
   assert.equal(landingPage.status, 200);
   assert.match(landingPage.headers.get('content-type'), /^text\/html/);
   assert.match(landingPage.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+  assert.equal(landingPage.headers.get('permissions-policy'), 'geolocation=(self)');
   assert.match(await landingPage.text(), /<title>/i);
   assert.equal((await fetch(`${origin}/data/board.json`)).status, 404);
+});
+
+test('the API stores coarse locations only and lets only the owner remove them', async context => {
+  const { origin, dataFile } = await fixture(context, { demo: false });
+  const finder = browser(origin);
+  const outsider = browser(origin);
+  const location = { lat: 45.52536, lng: -73.56984, accuracyMeters: 38.9, altitude: 71 };
+  const expectedLocation = { lat: 45.53, lng: -73.57, accuracyMeters: 1000 };
+
+  const legacy = await finder.request('/api/listings', { method: 'POST', body: foundKeys });
+  assert.equal(legacy.response.status, 201);
+  assert.ok(!Object.hasOwn(legacy.data.listing, 'location'));
+  const malformed = await finder.request('/api/listings', {
+    method: 'POST',
+    body: { ...foundKeys, location: { ...location, lat: '45.52536' } },
+  });
+  assert.equal(malformed.response.status, 422);
+  assert.equal(malformed.data.fields.location, 'invalid');
+
+  const created = await finder.request('/api/listings', { method: 'POST', body: { ...foundKeys, location } });
+  assert.equal(created.response.status, 201);
+  assert.deepEqual(created.data.listing.location, expectedLocation);
+  const endpoint = `/api/listings/${created.data.listing.id}`;
+  const selectCreated = ({ data }) => data.listings.find(({ id }) => id === created.data.listing.id);
+  const publicListing = selectCreated(await outsider.request('/api/board'));
+  assert.deepEqual(publicListing.location, expectedLocation);
+  assert.equal(publicListing.mine, false);
+  assert.ok(!Object.hasOwn(publicListing, 'owner'));
+
+  const stored = JSON.parse(await readFile(dataFile, 'utf8'));
+  assert.deepEqual(stored.listings[0].location, expectedLocation);
+  const forbidden = await outsider.request(endpoint, { method: 'PATCH', body: { location: null } });
+  assert.equal(forbidden.response.status, 404);
+  const overwrite = await finder.request(endpoint, { method: 'PATCH', body: { location } });
+  assert.equal(overwrite.response.status, 422);
+  assert.equal(overwrite.data.fields.location, 'invalid');
+  assert.deepEqual(selectCreated(await outsider.request('/api/board')).location, expectedLocation);
+
+  const removal = await finder.request(endpoint, { method: 'PATCH', body: { location: null } });
+  assert.equal(removal.response.status, 200);
+  assert.equal(removal.data.listing.status, 'open');
+  assert.ok(!Object.hasOwn(removal.data.listing, 'location'));
+  assert.ok(!Object.hasOwn(selectCreated(await outsider.request('/api/board')), 'location'));
+  const afterRemoval = JSON.parse(await readFile(dataFile, 'utf8'));
+  assert.ok(!Object.hasOwn(afterRemoval.listings[0], 'location'));
+});
+
+test('the board projects a curated location for older sample listings', async context => {
+  const { origin, dataFile, start } = await fixture(context);
+  const seeded = (await browser(origin).request('/api/board')).data.listings.find(({ location }) => location);
+  assert.ok(seeded?.demo);
+  const state = JSON.parse(await readFile(dataFile, 'utf8'));
+  const previous = state.listings.find(({ id }) => id === seeded.id);
+  delete previous.location;
+  state.listings.push({ ...previous, id: 'old-real-post', demo: false });
+  await writeFile(dataFile, JSON.stringify(state), 'utf8');
+
+  const restarted = await start();
+  const board = (await browser(restarted.origin).request('/api/board')).data.listings;
+  assert.deepEqual(board.find(({ id }) => id === seeded.id).location, seeded.location);
+  assert.ok(!Object.hasOwn(board.find(({ id }) => id === 'old-real-post'), 'location'));
 });

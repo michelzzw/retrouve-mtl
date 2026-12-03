@@ -11,6 +11,7 @@ const runtime = new URL('server/', destination);
 
 const modules = [
   'public/domain/catalog.mjs',
+  'public/domain/geo.mjs',
   'public/domain/model.mjs',
   'server/api.mjs',
   'server/http-headers.mjs',

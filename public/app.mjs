@@ -3,6 +3,8 @@ import { createViews, hash } from "./views.mjs";
 import { copy, translate } from "./i18n.mjs";
 import { serviceDate } from "./domain/catalog.mjs";
 import { validateListing } from "./domain/model.mjs";
+import { coarsenLocation, DEFAULT_NEARBY_RADIUS_KM, NEARBY_RADII_KM } from "./domain/geo.mjs";
+import { readBrowserLocation } from "./geolocation.mjs";
 
 const app = document.querySelector("#app");
 const announcement = document.querySelector("#announcement");
@@ -12,7 +14,7 @@ const types = new Set(["lost", "found"]);
 const defaultFilters = () => ({ query: "", city: "", category: "", type: "" });
 const defaultDraft = (type = "lost") => ({
   type, title: "", description: "", category: "", city: "", area: "", eventDate: serviceDate(),
-  languageChoice: "", language: "", image: ""
+  languageChoice: "", language: "", image: "", location: null
 });
 
 function getLocale() {
@@ -33,7 +35,8 @@ function route() {
 const state = {
   locale: getLocale(), route: route(), filters: defaultFilters(), listings: [], threads: [],
   demo: false, draft: defaultDraft(), fieldErrors: {}, error: "", photoStatus: "", messageDraft: "",
-  boardStatus: "loading", inboxStatus: "idle", busy: false
+  boardStatus: "loading", inboxStatus: "idle", busy: false,
+  geo: { nearby: null, radiusKm: DEFAULT_NEARBY_RADIUS_KM, boardStatus: "", postStatus: "" }
 };
 if (state.route.page === "post" && types.has(state.route.id)) state.draft.type = state.route.id;
 
@@ -42,6 +45,7 @@ let toastTimer;
 let photoRequest = 0;
 let boardRequest = 0;
 let inboxRequest = 0;
+const locationRequests = { nearby: null, post: null };
 
 function render() {
   document.documentElement.lang = state.locale === "fr" ? "fr-CA" : "en-CA";
@@ -158,7 +162,7 @@ async function submit(form) {
   const formId = form.id;
   let payload;
   if (formId === "post-form") {
-    if (state.photoStatus === "photoProcessing") return;
+    if (state.photoStatus === "photoProcessing" || state.geo.postStatus === "geoFinding") return;
     const draft = state.draft;
     payload = { ...draft, language: draft.languageChoice === "other" ? draft.language : draft.languageChoice };
     delete payload.languageChoice;
@@ -190,6 +194,7 @@ async function submit(form) {
       const { listing } = await api("listings", { method: "POST", body: payload });
       cacheListing(listing);
       state.draft = defaultDraft();
+      state.geo.postStatus = "";
       state.photoStatus = "";
       if (onOrigin()) go("listing", listing.id);
       announce("posted");
@@ -222,21 +227,80 @@ async function submit(form) {
   }
 }
 
-async function changeStatus(status) {
+async function updateListing(patch, confirmation) {
   if (state.busy) return;
   const id = state.route.id;
   state.busy = true;
   state.error = "";
   render();
   try {
-    const data = await api("listings/" + id, { method: "PATCH", body: { status } });
+    const data = await api("listings/" + id, { method: "PATCH", body: patch });
     cacheListing(data.listing);
-    announce("updated");
+    announce(confirmation);
   } catch (error) {
     state.error = translateError(error);
   } finally {
     state.busy = false;
     render();
+  }
+}
+
+function locationStatusKey(scope) {
+  return scope === "nearby" ? "boardStatus" : "postStatus";
+}
+
+function stopLocation(scope) {
+  locationRequests[scope]?.abort();
+  locationRequests[scope] = null;
+  state.geo[locationStatusKey(scope)] = "";
+}
+
+function refreshLocationView(scope) {
+  const id = scope === "nearby" ? "#board-location" : "#post-location";
+  const control = document.activeElement?.closest(id);
+  const action = document.activeElement?.dataset.action;
+  render();
+  if (!control && !(scope === "nearby" && action === "geo-clear")) return;
+  const wrapper = app.querySelector(id);
+  const buttons = [...(wrapper?.querySelectorAll("button:not([disabled])") ?? [])];
+  const replacement = buttons.find((button) => button.dataset.action === action) ?? buttons[0];
+  replacement?.focus({ preventScroll: true });
+}
+
+function clearLocation(scope) {
+  stopLocation(scope);
+  if (scope === "nearby") state.geo.nearby = null;
+  else state.draft.location = null;
+}
+
+async function acquireLocation(scope) {
+  if (state.busy || locationRequests[scope]) return;
+  const request = new AbortController();
+  const statusKey = locationStatusKey(scope);
+  locationRequests[scope] = request;
+  state.geo[statusKey] = "geoFinding";
+  refreshLocationView(scope);
+  try {
+    const position = await readBrowserLocation({ signal: request.signal, fresh: scope === "post" });
+    if (locationRequests[scope] !== request) return;
+    if (scope === "nearby") {
+      state.geo.nearby = position;
+      state.geo.boardStatus = "";
+      announce("geoActive");
+    } else {
+      state.draft.location = coarsenLocation(position);
+      state.geo.postStatus = state.draft.location ? "geoAttached" : "geoImprecise";
+    }
+  } catch (error) {
+    if (locationRequests[scope] !== request) return;
+    if (scope === "nearby") state.geo.nearby = null;
+    const key = error?.code;
+    state.geo[statusKey] = key && Object.hasOwn(copy[state.locale], key) ? key : "geoUnavailable";
+  } finally {
+    if (locationRequests[scope] === request) {
+      locationRequests[scope] = null;
+      refreshLocationView(scope);
+    }
   }
 }
 
@@ -282,7 +346,10 @@ async function selectPhoto(file) {
 }
 
 addEventListener("hashchange", () => {
+  const previous = state.route.page;
   state.route = route();
+  if (previous === "board" && state.route.page !== "board" && locationRequests.nearby) stopLocation("nearby");
+  if (previous === "post" && state.route.page !== "post" && locationRequests.post) stopLocation("post");
   if (state.route.page === "post" && types.has(state.route.id)) state.draft.type = state.route.id;
   state.fieldErrors = {};
   state.error = "";
@@ -297,6 +364,12 @@ app.addEventListener("input", ({ target }) => {
   if (target.id === "search") {
     state.filters.query = target.value;
     renderResults();
+  } else if (target.id === "filter-radius") {
+    const radius = Number(target.value);
+    if (NEARBY_RADII_KM.includes(radius)) {
+      state.geo.radiusKm = radius;
+      renderResults();
+    }
   } else if (target.id === "filter-city" || target.id === "filter-category") {
     state.filters[target.id === "filter-city" ? "city" : "category"] = target.value;
     renderResults();
@@ -343,6 +416,7 @@ app.addEventListener("click", async (event) => {
     renderResults();
   } else if (action === "clear") {
     state.filters = defaultFilters();
+    clearLocation("nearby");
     render();
     app.querySelector("#search")?.focus();
   } else if (action === "draft-type") {
@@ -358,7 +432,21 @@ app.addEventListener("click", async (event) => {
   } else if (action === "refresh") {
     await refresh();
   } else if (action === "status") {
-    await changeStatus(value);
+    await updateListing({ status: value }, "updated");
+  } else if (action === "geo-nearby" || action === "geo-post") {
+    await acquireLocation(action === "geo-nearby" ? "nearby" : "post");
+  } else if (action === "geo-clear" || action === "geo-remove-draft") {
+    const scope = action === "geo-clear" ? "nearby" : "post";
+    if (locationRequests[scope]) {
+      stopLocation(scope);
+    } else {
+      const hadLocation = scope === "nearby" ? state.geo.nearby : state.draft.location;
+      clearLocation(scope);
+      if (hadLocation) announce(scope === "nearby" ? "geoCleared" : "geoRemoved");
+    }
+    refreshLocationView(scope);
+  } else if (action === "geo-remove-listing") {
+    await updateListing({ location: null }, "geoRemoved");
   } else if (action === "share") {
     try {
       await navigator.clipboard.writeText(location.href);
