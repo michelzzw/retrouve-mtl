@@ -3,19 +3,24 @@ import { createViews, hash } from "./views.mjs";
 import { copy, translate } from "./i18n.mjs";
 import { serviceDate } from "./domain/catalog.mjs";
 import { validateListing } from "./domain/model.mjs";
+import { normalizeContactEmail } from "./domain/contact.mjs";
 import { coarsenLocation, DEFAULT_NEARBY_RADIUS_KM, NEARBY_RADII_KM } from "./domain/geo.mjs";
 import { readBrowserLocation } from "./geolocation.mjs";
 
 const app = document.querySelector("#app");
 const announcement = document.querySelector("#announcement");
 const preferenceKey = "retrouve-ui-language";
-const pages = new Set(["board", "post", "listing", "inbox", "mine", "guide"]);
+const pages = new Set(["board", "post", "listing", "matches", "inbox", "mine", "account", "guide"]);
 const types = new Set(["lost", "found"]);
 const defaultFilters = () => ({ query: "", city: "", category: "", type: "" });
 const defaultDraft = (type = "lost") => ({
   type, title: "", description: "", category: "", city: "", area: "", eventDate: serviceDate(),
-  languageChoice: "", language: "", image: "", location: null
+  languageChoice: "", language: "", image: "", location: null, contactEmail: ""
 });
+
+const defaultIdentity = () => ({ account: null, verifiedEmail: null, emailNotifications: false, mailAvailable: false, demoAuth: false });
+const defaultAuthDraft = () => ({ email: "", code: "", mode: "login", phase: "email", demoCode: "", adoptGuest: true });
+const accountForms = new Set(["account-code-form", "account-verify-form", "account-prefs-form"]);
 
 function getLocale() {
   try {
@@ -35,7 +40,8 @@ function route() {
 const state = {
   locale: getLocale(), route: route(), filters: defaultFilters(), listings: [], threads: [],
   demo: false, draft: defaultDraft(), fieldErrors: {}, error: "", photoStatus: "", messageDraft: "",
-  boardStatus: "loading", inboxStatus: "idle", busy: false,
+  boardStatus: "loading", inboxStatus: "idle", busy: false, identityLoading: true,
+  identity: defaultIdentity(), authDraft: defaultAuthDraft(), claimEmail: "", contactDraft: { listingId: "", contactEmail: "" },
   geo: { nearby: null, radiusKm: DEFAULT_NEARBY_RADIUS_KM, boardStatus: "", postStatus: "" }
 };
 if (state.route.page === "post" && types.has(state.route.id)) state.draft.type = state.route.id;
@@ -98,7 +104,7 @@ async function loadBoard() {
   } catch {
     if (request === boardRequest) state.boardStatus = "error";
   } finally {
-    if (request === boardRequest && ["board","mine","listing"].includes(state.route.page)) render();
+    if (request === boardRequest && ["board","mine","listing","matches"].includes(state.route.page)) render();
   }
 }
 
@@ -118,6 +124,87 @@ async function loadInbox({ quietly = false } = {}) {
     state.error = "failed";
     state.inboxStatus = "error";
     if (state.route.page === "inbox") render();
+  }
+}
+
+async function loadIdentity() {
+  try {
+    state.identity = await api("account");
+  } catch {
+    if (state.route.page === "account") state.error = "failed";
+  } finally {
+    state.identityLoading = false;
+    if (["board", "account", "post", "listing", "matches"].includes(state.route.page)) render();
+  }
+}
+
+function verifiedEmail() {
+  return state.identity.account?.email || state.identity.verifiedEmail || "";
+}
+
+async function synchronizeIdentity(identity) {
+  boardRequest += 1;
+  inboxRequest += 1;
+  state.identity = identity;
+  state.authDraft = defaultAuthDraft();
+  state.threads = [];
+  state.inboxStatus = "idle";
+  await Promise.all([loadBoard(), ...(state.route.page === "inbox" ? [loadInbox()] : [])]);
+}
+
+async function submitAccount(form) {
+  if (state.busy) return;
+  const formId = form.id;
+  const data = new FormData(form);
+  const draft = state.authDraft;
+  state.error = "";
+  state.fieldErrors = {};
+  state.busy = true;
+  render();
+  let nextFocus;
+  try {
+    if (formId === "account-code-form") {
+      draft.email = String(data.get("email") ?? "").trim();
+      draft.mode = String(data.get("mode") ?? draft.mode);
+      const sent = await api("account/code", { method: "POST", body: { email: draft.email, mode: draft.mode, locale: state.locale } });
+      Object.assign(draft, { phase: "code", demoCode: sent.demoCode ?? "", code: "" });
+      announce("authCodeSent");
+      nextFocus = '#account-verify-form [name="code"]';
+    } else if (formId === "account-verify-form") {
+      draft.code = String(data.get("code") ?? draft.code).trim();
+      const method = draft.mode;
+      const body = { email: draft.email, code: draft.code, mode: method, adoptGuest: method === "login" && data.has("adoptGuest") };
+      const verified = await api("account/verify", { method: "POST", body });
+      await synchronizeIdentity(verified);
+      announce(method === "login" ? "authSignedIn" : "authVerified");
+    } else {
+      const body = { emailNotifications: data.has("emailNotifications") };
+      state.identity = await api("account", { method: "PATCH", body });
+      announce("authSaved");
+    }
+  } catch (error) {
+    if (state.route.page === "account") state.error = translateError(error, formId);
+  } finally {
+    state.busy = false;
+    render();
+    app.querySelector(nextFocus ?? "[aria-invalid=true]")?.focus();
+  }
+}
+
+async function logout() {
+  if (state.busy) return;
+  state.busy = true;
+  state.error = "";
+  render();
+  try {
+    const identity = await api("account/logout", { method: "POST", body: {} });
+    await synchronizeIdentity(identity);
+    announce("authSignedOut");
+  } catch (error) {
+    state.error = translateError(error);
+  } finally {
+    state.busy = false;
+    render();
   }
 }
 
@@ -146,8 +233,13 @@ function go(page, id) {
 
 function translateError(error, form) {
   const errors = Object.fromEntries(Object.entries(error.fields ?? {}).filter(([, code]) => Object.hasOwn(copy[state.locale], code)));
-  state.fieldErrors = form === "post-form" ? errors : {};
+  state.fieldErrors = form ? errors : {};
   if (Object.keys(state.fieldErrors).length) return "inputErrors";
+  const authErrors = {
+    invalid_code: "authInvalidCode", authentication_required: "authRequired",
+    mail_unavailable: "authMailUnavailable", delivery_failed: "authDeliveryFailed"
+  };
+  if (authErrors[error.message]) return authErrors[error.message];
   if (error.message === "listing_closed") return "closed";
   if (error.message === "rate_limited") return "rateLimited";
   if (["own_listing", "not_found", "thread_exists"].includes(error.message)) return "unavailableAction";
@@ -160,13 +252,29 @@ async function submit(form) {
   const page = state.route.page;
   const onOrigin = () => origin === location.hash && page === state.route.page;
   const formId = form.id;
+  if (accountForms.has(formId)) {
+    await submitAccount(form);
+    return;
+  }
+  if (formId === "listing-contact-form") {
+    const contactEmail = String(new FormData(form).get("contactEmail") ?? "");
+    state.contactDraft = { listingId: state.route.id, contactEmail };
+    await updateListing({ contactEmail }, "authContactSaved", formId);
+    return;
+  }
+  if (!["post-form", "contact-form", "reply-form"].includes(formId)) return;
+
   let payload;
   if (formId === "post-form") {
     if (state.photoStatus === "photoProcessing" || state.geo.postStatus === "geoFinding") return;
     const draft = state.draft;
-    payload = { ...draft, language: draft.languageChoice === "other" ? draft.language : draft.languageChoice };
+    payload = { ...draft, language: draft.languageChoice === "other" ? draft.language : draft.languageChoice, locale: state.locale };
+    if (verifiedEmail()) delete payload.contactEmail;
     delete payload.languageChoice;
     const { errors } = validateListing(payload);
+    if (!verifiedEmail() && !normalizeContactEmail(payload.contactEmail)) {
+      errors.contactEmail = payload.contactEmail?.trim() ? "invalid" : "required";
+    }
     state.fieldErrors = errors;
     if (Object.keys(errors).length) {
       state.error = "inputErrors";
@@ -176,6 +284,10 @@ async function submit(form) {
     }
   } else {
     payload = { text: state.messageDraft.trim() };
+    if (formId === "contact-form") {
+      payload.contactEmail = String(new FormData(form).get("contactEmail") ?? "");
+      payload.locale = state.locale;
+    }
     if (payload.text.length < 2) {
       const input = form.querySelector("textarea");
       input.setCustomValidity(translate(state.locale, "invalid"));
@@ -196,22 +308,27 @@ async function submit(form) {
       state.draft = defaultDraft();
       state.geo.postStatus = "";
       state.photoStatus = "";
-      if (onOrigin()) go("listing", listing.id);
+      if (onOrigin()) go("matches", listing.id);
       announce("posted");
     } else if (formId === "contact-form") {
-      let thread;
-      try {
-        ({ thread } = await api("listings/" + listingId + "/threads", { method: "POST", body: payload }));
-      } catch (error) {
-        if (error.message !== "thread_exists") throw error;
-        const data = await api("threads");
-        thread = data.threads.find((item) => item.listingId === listingId);
-        if (!thread) throw error;
-        ({ thread } = await api("threads/" + thread.id + "/messages", { method: "POST", body: payload }));
+      let thread = state.threads.find((item) => item.listingId === listingId && item.mine);
+      if (thread) {
+        ({ thread } = await api("threads/" + thread.id + "/messages", { method: "POST", body: { text: payload.text } }));
+      } else {
+        try {
+          ({ thread } = await api("listings/" + listingId + "/threads", { method: "POST", body: payload }));
+        } catch (error) {
+          if (error.message !== "thread_exists") throw error;
+          const data = await api("threads");
+          thread = data.threads.find((item) => item.listingId === listingId && item.mine);
+          if (!thread) throw error;
+          ({ thread } = await api("threads/" + thread.id + "/messages", { method: "POST", body: { text: payload.text } }));
+        }
       }
       cacheThread(thread);
       if (onOrigin()) go("inbox", thread.id);
       state.messageDraft = "";
+      state.claimEmail = "";
       announce("sent");
     } else {
       const { thread } = await api("threads/" + threadId + "/messages", { method: "POST", body: payload });
@@ -227,7 +344,7 @@ async function submit(form) {
   }
 }
 
-async function updateListing(patch, confirmation) {
+async function updateListing(patch, confirmation, formId) {
   if (state.busy) return;
   const id = state.route.id;
   state.busy = true;
@@ -236,9 +353,10 @@ async function updateListing(patch, confirmation) {
   try {
     const data = await api("listings/" + id, { method: "PATCH", body: patch });
     cacheListing(data.listing);
+    if (formId) state.contactDraft = { listingId: "", contactEmail: "" };
     announce(confirmation);
   } catch (error) {
-    state.error = translateError(error);
+    state.error = translateError(error, formId);
   } finally {
     state.busy = false;
     render();
@@ -354,6 +472,8 @@ addEventListener("hashchange", () => {
   state.fieldErrors = {};
   state.error = "";
   state.messageDraft = "";
+  state.claimEmail = "";
+  state.contactDraft = { listingId: state.route.id, contactEmail: "" };
   render();
   document.querySelector("#main")?.focus({ preventScroll: true });
   scrollTo(0, 0);
@@ -379,6 +499,13 @@ app.addEventListener("input", ({ target }) => {
       render();
       document.querySelector("#post-languageChoice")?.focus();
     }
+  } else if (accountForms.has(target.form?.id)) {
+    if (target.name === "email" || target.name === "code" || target.name === "mode") state.authDraft[target.name] = target.value;
+    if (target.name === "adoptGuest") state.authDraft.adoptGuest = target.checked;
+  } else if (target.form?.id === "listing-contact-form" && target.name === "contactEmail") {
+    state.contactDraft = { listingId: state.route.id, contactEmail: target.value };
+  } else if (target.form?.id === "contact-form" && target.name === "contactEmail") {
+    state.claimEmail = target.value;
   } else if (target.name === "text") {
     state.messageDraft = target.value;
     target.setCustomValidity("");
@@ -431,6 +558,21 @@ app.addEventListener("click", async (event) => {
     app.querySelector("#post-image")?.focus();
   } else if (action === "refresh") {
     await refresh();
+  } else if (action === "account-logout") {
+    await logout();
+  } else if (action === "account-upgrade") {
+    state.authDraft = { ...defaultAuthDraft(), email: verifiedEmail(), phase: "upgrade" };
+    state.error = "";
+    state.fieldErrors = {};
+    render();
+    app.querySelector('#account-code-form [name="email"]')?.focus();
+  } else if (action === "account-restart") {
+    state.authDraft = { ...defaultAuthDraft(), email: state.authDraft.email, mode: state.authDraft.mode,
+      phase: state.identity.verifiedEmail && !state.identity.account ? "upgrade" : "email" };
+    state.error = "";
+    state.fieldErrors = {};
+    render();
+    app.querySelector('#account-code-form [name="email"]')?.focus();
   } else if (action === "status") {
     await updateListing({ status: value }, "updated");
   } else if (action === "geo-nearby" || action === "geo-post") {
@@ -459,6 +601,7 @@ app.addEventListener("click", async (event) => {
 
 render();
 const ready = loadBoard();
+void ready.then(loadIdentity);
 if (state.route.page === "inbox") void ready.then(() => loadInbox());
 setInterval(() => {
   if (state.route.page === "inbox" && !state.busy && !state.messageDraft && !document.hidden) {

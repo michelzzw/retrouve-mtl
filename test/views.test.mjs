@@ -152,3 +152,26 @@ test('GPS is optional on the post form and tagged location removal is visible to
   assert.match(html, /Approximate location attached/);
   assert.doesNotMatch(html, /data-action="geo-remove-listing"|73\.56/);
 });
+
+
+test('a signed-in owner can go directly from a new listing to its ranked matches', () => {
+  const original = examples.find(({ id }) => id === 'example-keys');
+  const own = { ...original, id: 'my-report', demo: false, mine: true, title: 'Mon trousseau' };
+  const state = viewState({
+    route: { page: 'matches', id: own.id },
+    listings: [own, ...examples],
+    identity: { account: { email: 'private@example.test' } }
+  });
+  const html = createViews(state).render();
+  assert.match(html, /<h2[^>]*>Mon trousseau<\/h2>/);
+  assert.match(html, /href="#listing\/example-keys-lost"/);
+  assert.match(html, /Positions approximatives proches/);
+  assert.doesNotMatch(html, /private@example\.test/);
+});
+
+test('matches explains when visitors need to post or no candidates are compatible yet', () => {
+  const state = viewState({ route: { page: 'matches', id: '' }, demo: false, listings: [] });
+  assert.match(createViews(state).render(), new RegExp(translate('fr', 'matchesNoListings')));
+  state.listings = [{ ...examples[0], mine: true, demo: false }];
+  assert.match(createViews(state).render(), new RegExp(translate('fr', 'noMatches')));
+});

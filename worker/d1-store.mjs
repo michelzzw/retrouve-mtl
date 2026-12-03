@@ -4,22 +4,28 @@ const WRITE_ATTEMPTS = 12;
 
 const selectMeta = 'SELECT version, demo FROM board_meta WHERE id = 1';
 const selectEntries = 'SELECT kind, id, content FROM board_entry ORDER BY version, id';
+const selectIdentity = 'SELECT kind, id, content FROM identity_entry ORDER BY version, id';
+const identityKinds = { account: 'accounts', session: 'sessions', challenge: 'challenges' };
 const versionMatches = 'EXISTS (SELECT 1 FROM board_meta WHERE id = 1 AND version = ?)';
 
 function storedRows(state) {
   const rows = new Map();
   function insert(kind, id, value) {
-    rows.set(`${kind}/${id}`, { kind, id, content: JSON.stringify(value) });
+    const table = Object.hasOwn(identityKinds, kind) ? 'identity_entry' : 'board_entry';
+    rows.set(`${kind}/${id}`, { table, kind, id, content: JSON.stringify(value) });
   }
   for (const listing of state.listings) insert('listing', listing.id, listing);
   for (const { messages, ...thread } of state.threads) {
     insert('thread', thread.id, thread);
     for (const message of messages) insert('message', message.id, { ...message, threadId: thread.id });
   }
+  for (const [kind, field] of Object.entries(identityKinds)) {
+    for (const record of state[field] ?? []) insert(kind, record.id, record);
+  }
   return rows;
 }
 
-function decodeState(meta, rows) {
+function decodeState(meta, rows, identities) {
   const listings = [];
   const threads = new Map();
   const messages = [];
@@ -31,7 +37,11 @@ function decodeState(meta, rows) {
   }
   for (const { threadId, ...message } of messages) threads.get(threadId)?.messages.push(message);
   listings.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
-  return { demo: Boolean(meta.demo), listings, threads: [...threads.values()] };
+  const state = { demo: Boolean(meta.demo), listings, threads: [...threads.values()], accounts: [], sessions: [], challenges: [] };
+  for (const row of identities) {
+    if (Object.hasOwn(identityKinds, row.kind)) state[identityKinds[row.kind]].push(JSON.parse(row.content));
+  }
+  return state;
 }
 
 export function createD1Store(db, { demo = true, now = () => new Date() } = {}) {
@@ -46,14 +56,14 @@ export function createD1Store(db, { demo = true, now = () => new Date() } = {}) 
   }
 
   async function readSnapshot() {
-    const readBoard = () => db.batch([db.prepare(selectMeta), db.prepare(selectEntries)]);
-    let [metaRows, entries] = await readBoard();
+    const readBoard = () => db.batch([db.prepare(selectMeta), db.prepare(selectEntries), db.prepare(selectIdentity)]);
+    let [metaRows, entries, identities] = await readBoard();
     if (!metaRows.results.length) {
       await initialize();
-      [metaRows, entries] = await readBoard();
+      [metaRows, entries, identities] = await readBoard();
     }
     const meta = metaRows.results[0];
-    return { version: meta.version, state: decodeState(meta, entries.results) };
+    return { version: meta.version, state: decodeState(meta, entries.results, identities.results) };
   }
 
   return {
@@ -67,17 +77,17 @@ export function createD1Store(db, { demo = true, now = () => new Date() } = {}) 
         const result = mutator(state);
         const after = storedRows(state);
         const writes = [];
-        for (const [key, { kind, id, content }] of after) {
+        for (const [key, { table, kind, id, content }] of after) {
           if (before.get(key)?.content === content) continue;
           writes.push(db.prepare(`
-            INSERT INTO board_entry (kind, id, version, content)
+            INSERT INTO ${table} (kind, id, version, content)
             SELECT ?, ?, ?, ? WHERE ${versionMatches}
             ON CONFLICT (kind, id) DO UPDATE SET content = excluded.content
           `).bind(kind, id, version + 1, content, version));
         }
-        for (const [key, { kind, id }] of before) {
+        for (const [key, { table, kind, id }] of before) {
           if (after.has(key)) continue;
-          writes.push(db.prepare(`DELETE FROM board_entry WHERE kind = ? AND id = ? AND ${versionMatches}`).bind(kind, id, version));
+          writes.push(db.prepare(`DELETE FROM ${table} WHERE kind = ? AND id = ? AND ${versionMatches}`).bind(kind, id, version));
         }
         // Each row write is conditional on the observed revision. D1 commits a batch atomically.
         writes.push(db.prepare('UPDATE board_meta SET version = version + 1 WHERE id = 1 AND version = ?').bind(version));

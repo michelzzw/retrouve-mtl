@@ -4,12 +4,13 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { createWorker } from '../worker/site.mjs';
 
-const migration = readFileSync(new URL('../drizzle/0000_board.sql', import.meta.url), 'utf8');
+const migrations = ['0000_board.sql', '0001_identity.sql']
+  .map(path => readFileSync(new URL('../drizzle/' + path, import.meta.url), 'utf8'));
 const origin = 'https://retrouve.example';
 
 function d1Database(context) {
   const sqlite = new DatabaseSync(':memory:');
-  sqlite.exec(migration);
+  for (const migration of migrations) sqlite.exec(migration);
   context.after(() => sqlite.close());
   return {
     prepare(sql) {
@@ -44,7 +45,7 @@ function browser(worker, env) {
     if (body !== undefined) headers.set('content-type', 'application/json');
     if (cookie) headers.set('cookie', cookie);
     const response = await worker.fetch(new Request(`${origin}${path}`, { method, headers, body: JSON.stringify(body) }), env);
-    cookie ??= response.headers.get('set-cookie')?.split(';')[0];
+    cookie = response.headers.get('set-cookie')?.split(';')[0] ?? cookie;
     return { response, data: await response.json() };
   };
 }
@@ -71,6 +72,7 @@ test('D1 retains concurrent publishes and mediates private messages across worke
   const listing = {
     type: 'found', title: 'Clés avec ruban rouge', category: 'keys', city: 'montreal', area: 'Parc La Fontaine',
     eventDate: '2026-02-17', language: 'fr-CA', description: 'J’ai trouvé ces clés près de la patinoire.',
+    contactEmail: 'finder@example.test',
     location: { lat: 45.52536, lng: -73.56984, accuracyMeters: 38.9 },
   };
   const posts = await Promise.all(Array.from({ length: 5 }, (_, index) => finder('/api/listings', 'POST', {
@@ -82,7 +84,7 @@ test('D1 retains concurrent publishes and mediates private messages across worke
 
   const id = posts[0].data.listing.id;
   assert.deepEqual(board.data.listings.find(item => item.id === id).location, { lat: 45.53, lng: -73.57, accuracyMeters: 1000 });
-  const claim = await sender(`/api/listings/${id}/threads`, 'POST', { text: 'Il y a trois clés.' });
+  const claim = await sender(`/api/listings/${id}/threads`, 'POST', { text: 'Il y a trois clés.', contactEmail: 'claimant@example.test' });
   assert.equal(claim.response.status, 201);
   const replyPath = `/api/threads/${claim.data.thread.id}/messages`;
   const reply = await finder(replyPath, 'POST', { text: 'Je peux vous retrouver au parc.' });
@@ -96,4 +98,46 @@ test('D1 retains concurrent publishes and mediates private messages across worke
   assert.equal(removal.response.status, 200);
   const updated = await spectator('/api/board');
   assert.ok(!Object.hasOwn(updated.data.listings.find(item => item.id === id), 'location'));
+});
+test('D1 retains account ownership across devices and leaves older board data intact', async context => {
+  const env = { DB: d1Database(context), DEMO_AUTH: '1' };
+  const worker = createWorker({});
+  const first = browser(worker, env);
+  const second = browser(worker, env);
+  const initial = await first('/api/board');
+  const email = 'sql-demo@example.test';
+  const payload = { email, locale: 'fr', mode: 'login' };
+  const guestPost = await first('/api/listings', 'POST', {
+    type: 'lost', title: 'Carnet rouge', description: 'Un carnet de démonstration.', category: 'other',
+    city: 'montreal', area: 'Parc Laurier', eventDate: '2026-02-17', contactEmail: email,
+  });
+  assert.equal(guestPost.response.status, 201);
+  assert.equal(guestPost.data.listing.contactEmail, undefined);
+  const firstCode = await first('/api/account/code', 'POST', payload);
+  assert.match(firstCode.data.demoCode, /^[A-Z2-9]{8}$/);
+  const login = await first('/api/account/verify', 'POST', { ...payload, code: firstCode.data.demoCode, adoptGuest: true });
+  assert.equal(login.data.account.email, email);
+  assert.match(login.response.headers.get('set-cookie'), /HttpOnly; SameSite=Strict; Secure/);
+  assert.ok((await first('/api/board')).data.listings.find(item => item.id === guestPost.data.listing.id).mine);
+
+  await second('/api/account');
+  const secondCode = await second('/api/account/code', 'POST', payload);
+  assert.equal(secondCode.response.status, 429);
+  const nonDemoAddress = await second('/api/account/code', 'POST', { ...payload, email: 'private@example.net' });
+  assert.equal(nonDemoAddress.data.error, 'mail_unavailable');
+
+  // Expire only the request cooldown without altering accounts or historical rows.
+  const row = await env.DB.batch([env.DB.prepare("SELECT content FROM identity_entry WHERE kind = 'challenge'")]);
+  assert.doesNotMatch(row[0].results[0].content, new RegExp(firstCode.data.demoCode));
+  const entry = JSON.parse(row[0].results[0].content);
+  entry.createdAt -= 61_000;
+  await env.DB.batch([env.DB.prepare("UPDATE identity_entry SET content = ? WHERE kind = 'challenge' AND id = ?").bind(JSON.stringify(entry), entry.id)]);
+  const newCode = await second('/api/account/code', 'POST', payload);
+  assert.equal(newCode.response.status, 201);
+  assert.equal((await second('/api/account/verify', 'POST', { ...payload, code: newCode.data.demoCode })).data.account.email, email);
+
+  const restored = (await second('/api/board')).data.listings;
+  assert.ok(restored.find(item => item.id === guestPost.data.listing.id).mine);
+  assert.ok(initial.data.listings.every(item => restored.some(saved => saved.id === item.id)));
+  assert.doesNotMatch(JSON.stringify(restored), /sql-demo@example\.test/);
 });

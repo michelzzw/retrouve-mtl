@@ -4,6 +4,7 @@ import { translate } from "./i18n.mjs";
 import { CATEGORIES, CITIES, SERVICE_TIME_ZONE, serviceDate } from "./domain/catalog.mjs";
 import { NEARBY_RADII_KM, nearbyListings } from "./domain/geo.mjs";
 import { LISTING_LIMITS, rankMatches, filterListings } from "./domain/model.mjs";
+import { accountPage, claimantContactFields, ownerContactForm, publishContactFields } from "./contact-views.mjs";
 
 export function escape(value = "") {
   return String(value).replace(/[&<>"']/g, (character) => ({
@@ -14,6 +15,7 @@ export function escape(value = "") {
 export const hash = (page, id) => "#" + page + (id ? "/" + encodeURIComponent(id) : "");
 const reasonKeys = { category: "reasonCategory", place: "reasonPlace", nearby: "reasonNearby", gps: "reasonGps", date: "reasonDate", words: "reasonWords" };
 const validLanguage = /^[a-zA-Z0-9-]{1,63}$/;
+const MATCH_PREVIEW_LIMIT = 6;
 
 export function createViews(state) {
   const t = (key, args) => escape(translate(state.locale, key, args));
@@ -51,24 +53,27 @@ export function createViews(state) {
   const error = (field) => state.fieldErrors[field]
     ? `<small class="field-error" id="error-${field}">${t(state.fieldErrors[field])}</small>` : "";
   const invalid = (field) => state.fieldErrors[field] ? ` aria-invalid="true" aria-describedby="error-${field}"` : "";
+  const contactView = { t, escape, error, invalid };
   function header() {
     return `<a class="skip" href="#main" data-action="skip">${t("skip")}</a>
       <header class="site-header"><div class="container header-row">
         ${logo()}
         <nav aria-label="${t("navLabel")}" class="top-nav">
           <a href="#board"${active("board")}>${t("browse")}</a>
+          <a href="#matches"${active("matches")}>${t("matchesNav")}</a>
           <a href="#guide"${active("guide")}>${t("guide")}</a>
         </nav>
         <div class="header-actions">
           <a href="#mine" class="nav-icon" title="${t("myPosts")}" aria-label="${t("myPosts")}"${active("mine")}>${icon("list")}</a>
           <a href="#inbox" class="nav-icon" title="${t("messages")}" aria-label="${t("messages")}"${active("inbox")}>${icon("mail")}</a>
+          <a href="#account" class="nav-icon" title="${t(state.identity?.account ? "accountSignedInNav" : "accountNav")}" aria-label="${t(state.identity?.account ? "accountSignedInNav" : "accountNav")}"${active("account")}>${icon("user")}</a>
           <button class="locale" type="button" data-action="language" aria-label="${t("language")} – ${t("localeSwitch")}">${icon("globe")}<span>${t("localeSwitch")}</span></button>
           <a href="#post" class="button primary header-post"${active("post")}>${icon("plus")}${t("post")}</a>
         </div>
       </div></header>`;
   }
   function footer() {
-    return `<footer class="site-footer"><div class="container footer-row">${logo()}<p>${t("footer")}</p><nav><a href="#guide">${t("guide")}</a><a href="#mine">${t("myPosts")}</a></nav></div></footer>`;
+    return `<footer class="site-footer"><div class="container footer-row">${logo()}<p>${t("footer")}</p><nav><a href="#matches">${t("matchesNav")}</a><a href="#guide">${t("guide")}</a><a href="#mine">${t("myPosts")}</a></nav></div></footer>`;
   }
   function hero() {
     return `<section class="hero-wrap" aria-labelledby="hero-heading"><div class="container hero">
@@ -104,6 +109,44 @@ export function createViews(state) {
   }
   function errorPanel() {
     return `<div class="empty">${notice("failed")}<button class="button secondary" data-action="refresh">${t("retry")}</button></div>`;
+  }
+  function matchCards(matches) {
+    if (!matches.length) return `<div class="empty compact"><h3>${t("noMatches")}</h3><p>${t("noMatchesNext")}</p></div>`;
+    return `<div class="card-grid">${matches.slice(0, MATCH_PREVIEW_LIMIT).map(({ listing, reasons }) => card(listing, reasons)).join("")}</div>`;
+  }
+  function matchesPage() {
+    if (state.boardStatus === "loading") return section("matchesNav", "matchesPageIntro", `<p class="empty" role="status">${t("loading")}</p>`);
+    if (state.boardStatus === "error") return section("matchesNav", "matchesPageIntro", errorPanel());
+
+    const mine = state.listings.filter((listing) => listing.mine && listing.status === "open")
+      .sort((left, right) => (right.createdAt ?? "").localeCompare(left.createdAt ?? ""));
+    const selected = mine.find(({ id }) => id === state.route.id) ?? mine[0];
+    let demo;
+    if (state.demo) {
+      const samples = state.listings.filter((listing) => listing.demo && listing.status === "open");
+      const requested = samples.find(({ id }) => id === state.route.id);
+      if (requested) demo = requested;
+      else if (!selected) demo = samples.find((listing) => rankMatches(listing, samples).length > 0);
+    }
+    const subject = demo ?? selected;
+    const switcher = mine.length > 1 || (demo && mine.length) ? `<nav class="match-switcher" aria-label="${t("matchesChooseListing")}">
+      ${mine.map((listing) => `<a class="button secondary" href="${hash("matches", listing.id)}"${subject?.id === listing.id ? ' aria-current="page"' : ""}><span dir="auto"${postLanguage(listing)}>${escape(listing.title)}</span></a>`).join("")}
+    </nav>` : "";
+    if (!subject) return section("matchesNav", "matchesPageIntro", `<div class="empty"><h2>${t("matchesNoListings")}</h2><p>${t("matchesNoListingsHelp")}</p><a href="#post" class="button primary">${icon("plus")}${t("post")}</a></div>`);
+
+    const candidates = rankMatches(subject, demo ? state.listings.filter((listing) => listing.demo) : state.listings);
+    return section("matchesNav", "matchesPageIntro", `<div class="match-dashboard">
+      ${switcher}
+      <article class="panel match-subject"><div><div class="match-subject-label">${badge(subject)}${demo ? `<span class="badge sample">${t("matchesDemo")}</span>` : ""}</div>
+        <h2 dir="auto"${postLanguage(subject)}>${escape(subject.title)}</h2><p class="meta">${locationLine(subject)}</p></div>
+        <a class="button secondary" href="${hash("listing", subject.id)}">${t("matchesOpenListing")}</a>
+      </article>
+      ${demo ? `<p class="tip">${icon("shield")}${t("matchesDemoNote")}</p>` : ""}
+      <section class="matches match-results" aria-labelledby="match-results-title"><div class="section-heading">
+        <div><h2 id="match-results-title">${t("matchTitle")}</h2><p>${t("matchesReview")}</p></div>
+        <button type="button" class="button secondary" data-action="refresh">${icon("refresh")}${t("refresh")}</button>
+      </div>${matchCards(candidates)}</section>
+    </div>`);
   }
   function geoFeedback(status, id) {
     if (!status) return "";
@@ -190,6 +233,7 @@ export function createViews(state) {
         ${state.photoStatus ? `<p role="status">${t(state.photoStatus)}</p>` : ""}
         ${d.image ? `<div class="photo-preview"><img src="${imgPath(d)}" alt=""><button class="button secondary" data-action="remove-photo" type="button">${t("removePhoto")}</button></div>` : ""}</div>
       <p class="tip">${icon("shield")}${t("publicHint")}</p>
+      ${publishContactFields(state, contactView)}
       <button type="submit" class="button primary" ${state.busy || finding || state.photoStatus === "photoProcessing" ? "disabled" : ""}>${t(state.busy ? "publishing" : "publish")}</button></form>`);
   }
   function detail() {
@@ -197,7 +241,7 @@ export function createViews(state) {
     if (state.boardStatus === "error") return `<div class="container">${errorPanel()}</div>`;
     const listing = state.listings.find(({ id }) => id === state.route.id);
     if (!listing) return `<div class="container empty"><p>${t("unavailable")}</p><a href="#board">${t("back")}</a></div>`;
-    const matches = rankMatches(listing, state.listings).slice(0, 6);
+    const matches = rankMatches(listing, state.listings);
     const contactTitle = listing.type === "found" ? "contactFound" : "contactLost";
     return `<section class="container inner-page detail-page"><a class="back-link" href="#board">${t("back")}</a>
       <div class="detail-grid"><article class="panel detail-card">
@@ -210,16 +254,19 @@ export function createViews(state) {
         <button class="button secondary" data-action="share">${icon("share")}${t("share")}</button></div></article>
         <aside class="panel contact-panel">
           ${state.error ? notice(state.error) : ""}
-          ${listing.mine ? `<h2>${t("myPosts")}</h2><p>${t("sessionNote")}</p><button class="button primary" data-action="status" data-value="${listing.status === "open" ? "resolved" : "open"}" ${state.busy ? "disabled" : ""}>${t(listing.status === "open" ? "markResolved" : "reopen")}</button>
-            ${listing.location ? `<button type="button" class="button secondary" data-action="geo-remove-listing" ${state.busy ? "disabled" : ""}>${t("geoDetach")}</button>` : ""}` :
+          ${listing.mine ? `<h2>${t("myPosts")}</h2><p>${t(state.identity?.account ? "accountOwnerNote" : "sessionNote")}</p>
+            ${listing.status === "open" ? `<a class="button primary" href="${hash("matches", listing.id)}">${icon("search")}${t("matchesView")}</a>` : ""}
+            <button class="button secondary" data-action="status" data-value="${listing.status === "open" ? "resolved" : "open"}" ${state.busy ? "disabled" : ""}>${t(listing.status === "open" ? "markResolved" : "reopen")}</button>
+            ${listing.location ? `<button type="button" class="button secondary" data-action="geo-remove-listing" ${state.busy ? "disabled" : ""}>${t("geoDetach")}</button>` : ""}
+            ${ownerContactForm(listing, state, contactView)}` :
             listing.status === "resolved" ? `<h2>${t("resolved")}</h2><p>${t("closed")}</p>` :
             `<h2>${t(contactTitle)}</h2><p>${t(listing.type === "found" ? "contactHint" : "contactNoteLost")}</p>
             ${listing.demo ? `<p class="tip">${icon("shield")}${t("demoSeed")}</p>` : ""}
-            <form id="contact-form"><label class="sr-only" for="contact-text">${t("contactPlaceholder")}</label><textarea dir="auto" id="contact-text" name="text" placeholder="${t("contactPlaceholder")}" required maxlength="2000">${escape(state.messageDraft)}</textarea>
+            <form id="contact-form">${claimantContactFields(state, contactView)}<label class="sr-only" for="contact-text">${t("contactPlaceholder")}</label><textarea dir="auto" id="contact-text" name="text" placeholder="${t("contactPlaceholder")}" required maxlength="2000">${escape(state.messageDraft)}</textarea>
             <button class="button primary" type="submit" ${state.busy ? "disabled" : ""}>${icon("mail")}${t("send")}</button></form>`}
         </aside></div>
       <section class="matches"><h2>${t("matchTitle")}</h2><p>${t("matchIntro")}</p>
-        ${matches.length ? `<div class="card-grid">${matches.map(({ listing: item, reasons }) => card(item, reasons)).join("")}</div>` : `<p class="empty compact">${t("noMatches")}</p>`}
+        ${matchCards(matches)}
       </section></section>`;
   }
   function inbox() {
@@ -247,6 +294,6 @@ export function createViews(state) {
       ${[["search","step1","step1Body"],["tag","step2","step2Body"],["mail","step3","step3Body"]].map(([symbol,title,desc]) => `<article class="panel guide-card">${icon(symbol)}<h2>${t(title)}</h2><p>${t(desc)}</p></article>`).join("")}
       </div><p class="tip">${icon("shield")}${t("sessionNote")}</p>`);
   }
-  const pages = { board, post: listingForm, listing: detail, inbox, mine, guide };
+  const pages = { board, post: listingForm, listing: detail, inbox, mine, matches: matchesPage, account: () => accountPage(state, contactView), guide };
   return { render: () => `${header()}<main id="main" tabindex="-1">${pages[state.route.page]()}</main>${footer()}`, boardResults };
 }

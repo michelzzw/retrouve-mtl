@@ -4,6 +4,7 @@ import { extname, relative, resolve, sep } from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createApi } from './api.mjs';
+import { createResendMailer } from './mail.mjs';
 import { assetContentTypes, securityHeaders } from './http-headers.mjs';
 import { createFileStore } from './storage.mjs';
 
@@ -84,9 +85,11 @@ export async function createAppServer({
   publicDirectory = DEFAULT_PUBLIC_DIRECTORY,
   publicOrigin,
   secureCookies = false,
+  mail,
+  demoAuth = demo,
 } = {}) {
   const store = await createFileStore(dataFile, { demo, now: now() });
-  const api = createApi({ store, now, publicOrigin, secureCookies, onError });
+  const api = createApi({ store, now, publicOrigin, secureCookies, onError, mail, demoAuth });
   const allowWrite = createWriteLimiter();
 
   return createServer(async (req, res) => {
@@ -129,7 +132,10 @@ async function main() {
   const port = Number(process.env.PORT ?? '4173');
   if (!Number.isInteger(port) || port < 1 || port > 65_535) throw new Error('PORT must be between 1 and 65535.');
   const publicOrigin = process.env.PUBLIC_ORIGIN ? new URL(process.env.PUBLIC_ORIGIN).origin : undefined;
+  const mail = createResendMailer({ apiKey: process.env.RESEND_API_KEY, from: process.env.MAIL_FROM, publicOrigin });
   const server = await createAppServer({
+    mail,
+    demoAuth: process.env.DEMO_AUTH !== '0' && process.env.DEMO_MODE !== '0',
     dataFile: process.env.DATA_FILE,
     demo: process.env.DEMO_MODE !== '0',
     publicOrigin,
