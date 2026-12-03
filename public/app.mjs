@@ -19,8 +19,10 @@ const defaultDraft = (type = "lost") => ({
 });
 
 const defaultIdentity = () => ({ account: null, verifiedEmail: null, emailNotifications: false, mailAvailable: false, demoAuth: false });
-const defaultAuthDraft = () => ({ email: "", code: "", mode: "login", phase: "email", demoCode: "", adoptGuest: true });
-const accountForms = new Set(["account-code-form", "account-verify-form", "account-prefs-form"]);
+const defaultAuthDraft = () => ({
+  email: "", code: "", mode: "login", passwordMode: "register", phase: "email", demoCode: "", adoptGuest: true
+});
+const accountForms = new Set(["account-code-form", "account-verify-form", "account-prefs-form", "account-password-form"]);
 
 function getLocale() {
   try {
@@ -163,7 +165,18 @@ async function submitAccount(form) {
   render();
   let nextFocus;
   try {
-    if (formId === "account-code-form") {
+    if (formId === "account-password-form") {
+      draft.email = String(data.get("email") ?? "").trim();
+      draft.passwordMode = data.get("passwordMode") === "login" || !state.identity.passwordSignup ? "login" : "register";
+      const registering = draft.passwordMode === "register";
+      const body = {
+        email: draft.email, password: String(data.get("password") ?? ""), locale: state.locale,
+        adoptGuest: data.has("adoptGuest")
+      };
+      const signedIn = await api(registering ? "account/register" : "account/login-password", { method: "POST", body });
+      await synchronizeIdentity(signedIn);
+      announce(registering ? "authRegistered" : "authSignedIn");
+    } else if (formId === "account-code-form") {
       draft.email = String(data.get("email") ?? "").trim();
       draft.mode = String(data.get("mode") ?? draft.mode);
       const sent = await api("account/code", { method: "POST", body: { email: draft.email, mode: draft.mode, locale: state.locale } });
@@ -188,6 +201,27 @@ async function submitAccount(form) {
     state.busy = false;
     render();
     app.querySelector(nextFocus ?? "[aria-invalid=true]")?.focus();
+  }
+}
+
+async function verifyCurrentEmail() {
+  const account = state.identity.account;
+  if (state.busy || !account || account.emailVerified !== false || !state.identity.mailAvailable) return;
+  const { email } = account;
+  state.busy = true;
+  state.error = "";
+  state.fieldErrors = {};
+  render();
+  try {
+    await api("account/code", { method: "POST", body: { email, mode: "verify", locale: state.locale } });
+    state.authDraft = { ...defaultAuthDraft(), email, mode: "verify", phase: "account-verification" };
+    announce("authCodeSent");
+  } catch (error) {
+    state.error = translateError(error);
+  } finally {
+    state.busy = false;
+    render();
+    app.querySelector('#account-verify-form [name="code"]')?.focus();
   }
 }
 
@@ -232,12 +266,16 @@ function go(page, id) {
 }
 
 function translateError(error, form) {
-  const errors = Object.fromEntries(Object.entries(error.fields ?? {}).filter(([, code]) => Object.hasOwn(copy[state.locale], code)));
+  const errors = Object.fromEntries(Object.entries(error.fields ?? {})
+    .map(([field, code]) => [field, code === "passwordTooShort" ? "authPasswordTooShort" : code])
+    .filter(([, code]) => Object.hasOwn(copy[state.locale], code)));
   state.fieldErrors = form ? errors : {};
   if (Object.keys(state.fieldErrors).length) return "inputErrors";
   const authErrors = {
     invalid_code: "authInvalidCode", authentication_required: "authRequired",
-    mail_unavailable: "authMailUnavailable", delivery_failed: "authDeliveryFailed"
+    mail_unavailable: "authMailUnavailable", delivery_failed: "authDeliveryFailed",
+    invalid_credentials: "authInvalidCredentials", email_unavailable: "authEmailUnavailable",
+    already_signed_in: "authAlreadySignedIn", password_required: "authPasswordRequired"
   };
   if (authErrors[error.message]) return authErrors[error.message];
   if (error.message === "listing_closed") return "closed";
@@ -502,6 +540,13 @@ app.addEventListener("input", ({ target }) => {
   } else if (accountForms.has(target.form?.id)) {
     if (target.name === "email" || target.name === "code" || target.name === "mode") state.authDraft[target.name] = target.value;
     if (target.name === "adoptGuest") state.authDraft.adoptGuest = target.checked;
+    if (target.name === "passwordMode" && target.checked) {
+      state.authDraft.passwordMode = target.value;
+      state.error = "";
+      state.fieldErrors = {};
+      render();
+      app.querySelector('#account-password-form [name="passwordMode"]:checked')?.focus();
+    }
   } else if (target.form?.id === "listing-contact-form" && target.name === "contactEmail") {
     state.contactDraft = { listingId: state.route.id, contactEmail: target.value };
   } else if (target.form?.id === "contact-form" && target.name === "contactEmail") {
@@ -560,6 +605,8 @@ app.addEventListener("click", async (event) => {
     await refresh();
   } else if (action === "account-logout") {
     await logout();
+  } else if (action === "account-verify-current") {
+    await verifyCurrentEmail();
   } else if (action === "account-upgrade") {
     state.authDraft = { ...defaultAuthDraft(), email: verifiedEmail(), phase: "upgrade" };
     state.error = "";

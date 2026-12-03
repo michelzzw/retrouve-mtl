@@ -14,6 +14,7 @@ const modules = [
   'public/domain/geo.mjs',
   'public/domain/model.mjs',
   'public/domain/contact.mjs',
+  'server/passwords.mjs',
   'server/identity.mjs',
   'server/mail.mjs',
   'server/api.mjs',

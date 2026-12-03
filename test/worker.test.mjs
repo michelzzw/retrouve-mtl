@@ -141,3 +141,25 @@ test('D1 retains account ownership across devices and leaves older board data in
   assert.ok(initial.data.listings.every(item => restored.some(saved => saved.id === item.id)));
   assert.doesNotMatch(JSON.stringify(restored), /sql-demo@example\.test/);
 });
+
+
+test('the hosted Worker creates password accounts in D1 without an email provider', async context => {
+  const env = { DB: d1Database(context), DEMO_MODE: '0', PASSWORD_SIGNUP: '1', PASSWORD_PEPPER: '78'.repeat(32) };
+  const worker = createWorker({});
+  const email = 'worker-signup@example.net';
+  const password = 'a durable test passphrase only';
+  const first = browser(worker, env);
+  const setup = await first('/api/account');
+  assert.equal(setup.data.passwordSignup, true);
+  assert.equal(setup.data.mailAvailable, false);
+  assert.equal((await first('/api/account/register', 'POST', { email, password })).data.account.emailVerified, false);
+
+  // A second runtime request may be served by another isolate.
+  const second = browser(createWorker({}), { ...env, PASSWORD_SIGNUP: '0' });
+  const settings = await second('/api/account');
+  assert.equal(settings.data.passwordSignup, false);
+  assert.equal(settings.data.passwordLogin, true);
+  assert.equal((await second('/api/account/login-password', 'POST', { email, password })).data.account.email, email);
+  const rows = await env.DB.batch([env.DB.prepare("SELECT content FROM identity_entry WHERE kind = 'account'")]);
+  assert.doesNotMatch(rows[0].results[0].content, /a durable test passphrase/);
+});

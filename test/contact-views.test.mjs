@@ -63,3 +63,35 @@ test("only verified identities see settings and the checkbox starts unchecked", 
   const checked = accountPage({ identity: { ...verified, emailNotifications: true } }, ui("en"));
   assert.match(checked, /id="account-notifications" checked/);
 });
+
+
+test("password registration works without email delivery and never renders a password value", () => {
+  const identity = { passwordSignup: true, mailAvailable: false };
+  const draft = { email: "new@example.com", password: "never-echo-this-secret" };
+  const registration = accountPage({ identity, authDraft: draft }, ui("en"));
+  assert.match(registration, /id="account-password-form"/);
+  assert.match(registration, /name="passwordMode" value="register" checked/);
+  assert.match(registration, /name="password" type="password" autocomplete="new-password" maxlength="128" minlength="15" required/);
+  assert.doesNotMatch(registration, /never-echo-this-secret|id="account-code-form"/);
+  const login = accountPage({ identity: { ...identity, demoAuth: true }, authDraft: { ...draft, passwordMode: "login" } }, ui("fr"));
+  assert.match(login, /name="passwordMode" value="login" checked/);
+  assert.match(login, /name="password" type="password" autocomplete="current-password" maxlength="128" required/);
+  assert.match(login, /id="account-code-form"/);
+});
+
+test("a password account can use private contact before verifying its email for notifications", () => {
+  const account = { email: "private@example.com", emailVerified: false };
+  const state = { identity: { account, mailAvailable: true } };
+  const contact = publishContactFields(state, ui("en"));
+  assert.match(contact, /Your account email will be used/);
+  assert.doesNotMatch(contact, /private@example\.com|verified email will be/);
+  const preferences = accountPage(state, ui("en"));
+  assert.match(preferences, /Email unverified/);
+  assert.match(preferences, /id="account-notifications" disabled/);
+  assert.match(preferences, /data-action="account-verify-current"/);
+  assert.doesNotMatch(accountPage({ identity: { account, demoAuth: true } }, ui("en")), /data-action="account-verify-current"/);
+  const verifying = accountPage({ ...state, authDraft: { phase: "account-verification", mode: "verify" } }, ui("en"));
+  assert.match(verifying, /id="account-verify-form"/);
+  assert.match(verifying, /Enter the code for private@example\.com/);
+  assert.doesNotMatch(verifying, /name="adoptGuest"/);
+});
